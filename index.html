@@ -57,7 +57,7 @@ a{color:var(--bleu)}
 </head>
 <body>
 <div id="map"></div>
-<div id="bandeau"><img id="bandeauImg" alt=""><span></span><button>Annuler</button></div>
+<div id="bandeau"><img id="bandeauImg" alt=""><span></span><div style="display:flex;flex-direction:column;gap:6px"><button id="bandeauIci">📍 Ici</button><button id="bandeauAnnuler">Annuler</button></div></div>
 <div id="barre">
   <button id="bPrise">📷 Prise</button>
   <button id="bBred" class="sec">❌ Bredouille</button>
@@ -72,7 +72,7 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '2.6';
+const VERSION = '2.7';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
 /* ================= Outils ================= */
 const $ = s => document.querySelector(s);
@@ -269,7 +269,24 @@ function choisirSurCarte(msg, apercu) {
     const fin = ll => { b.style.display = 'none'; map.off('click', clic); res(ll); };
     const clic = e => fin(e.latlng);
     map.on('click', clic);
-    b.querySelector('button').onclick = () => fin(null);
+    $('#bandeauAnnuler').onclick = () => fin(null);
+    $('#bandeauIci').onclick = async () => { $('#bandeauIci').textContent = '…'; const p = await localiser(); $('#bandeauIci').textContent = '📍 Ici'; if (p) fin(L.latLng(p.lat, p.lng)); };
+  });
+}
+
+/* ================= Position du téléphone ================= */
+function localiser() {
+  return new Promise(ok => {
+    if (!navigator.geolocation) { toast('Ce téléphone ne donne pas sa position à l\'appli.', 6000); return ok(null); }
+    navigator.geolocation.getCurrentPosition(
+      p => ok({lat: p.coords.latitude, lng: p.coords.longitude}),
+      e => {
+        toast(e.code === 1
+          ? "📍 Localisation refusée. Réglages → Confidentialité et sécurité → Service de localisation → Sites web Safari → « Lorsque l'app est active »."
+          : "📍 Position introuvable pour l'instant (pas de signal GPS ?).", 9000);
+        ok(null);
+      },
+      {enableHighAccuracy: true, timeout: 15000, maximumAge: 60000});
   });
 }
 
@@ -317,8 +334,8 @@ async function preparerPrise(file, cible, rang, memo = {}) {
   const recente = Math.abs(Date.now() - heure.getTime()) < 15 * 60000;
   if ((lat == null || lng == null) && recente && navigator.geolocation) {
     toast('Photo prise à l\'instant : localisation du téléphone…');
-    const pos = await new Promise(ok => navigator.geolocation.getCurrentPosition(ok, () => ok(null), {enableHighAccuracy: true, timeout: 15000, maximumAge: 60000}));
-    if (pos) { lat = pos.coords.latitude; lng = pos.coords.longitude; src = 'telephone'; }
+    const pos = await localiser();
+    if (pos) { lat = pos.lat; lng = pos.lng; src = 'telephone'; }
   }
   if (lat == null || lng == null) {
     if (cible) { lat = cible.lat; lng = cible.lng; src = 'sortie'; }
