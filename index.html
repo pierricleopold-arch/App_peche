@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Carnet de pêche">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#0b3d5c">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>Carnet de pêche</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js"></script>
+<style>
+:root{--bleu:#0b3d5c;--orange:#f28c28}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#1b2733}
+#map{position:fixed;inset:0}
+.leaflet-bottom{bottom:calc(68px + env(safe-area-inset-bottom))}
+#barre{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:10px 10px calc(10px + env(safe-area-inset-bottom));background:rgba(255,255,255,.96);box-shadow:0 -2px 10px rgba(0,0,0,.15);z-index:1000}
+#barre button{flex:1}
+button{font:inherit;font-size:15px;border:0;border-radius:12px;padding:12px 8px;background:var(--bleu);color:#fff;font-weight:600;cursor:pointer}
+button.sec{background:#e3e9ee;color:var(--bleu)}
+button.danger{background:#c0392b}
+#voile{position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:1500;display:none}
+#sheet{position:fixed;left:0;right:0;bottom:0;max-height:88%;overflow:auto;-webkit-overflow-scrolling:touch;background:#fff;border-radius:18px 18px 0 0;padding:16px 16px calc(16px + env(safe-area-inset-bottom));z-index:2000;box-shadow:0 -4px 20px rgba(0,0,0,.25);display:none}
+h2{margin:0 0 10px;font-size:20px;color:var(--bleu)}
+h3{margin:16px 0 6px;font-size:16px}
+label{display:block;font-size:13px;color:#566;margin:8px 0 3px}
+input,select,textarea{width:100%;font:inherit;font-size:16px;padding:9px;border:1px solid #cdd5dc;border-radius:10px;background:#fff;color:inherit}
+.grille{display:grid;grid-template-columns:1fr 1fr;gap:0 10px}
+.ligne{display:flex;gap:8px;margin-top:12px}
+.ligne button{flex:1}
+.photo{width:100%;border-radius:12px;margin:4px 0}
+.item{padding:10px;border:1px solid #e3e9ee;border-radius:12px;margin:8px 0;cursor:pointer}
+.petit{font-size:13px;color:#667}
+.check{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:15px;color:inherit}
+.check input{width:auto}
+#bandeau{position:fixed;top:calc(10px + env(safe-area-inset-top));left:10px;right:10px;z-index:1200;background:var(--bleu);color:#fff;padding:10px 12px;border-radius:12px;display:none;align-items:center;gap:10px;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+#bandeau span{flex:1}
+#bandeau button{background:#fff;color:var(--bleu);padding:8px 12px}
+#toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(80px + env(safe-area-inset-bottom));background:rgba(20,30,40,.92);color:#fff;padding:10px 14px;border-radius:12px;z-index:3000;max-width:90%;font-size:14px;display:none;text-align:center}
+a{color:var(--bleu)}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="bandeau"><span></span><button>Annuler</button></div>
+<div id="barre">
+  <button id="bPrise">📷 Prise</button>
+  <button id="bSortie" class="sec">🎣 Sortie</button>
+  <button id="bCarnet" class="sec">📋 Carnet</button>
+</div>
+<div id="voile"></div>
+<div id="sheet"></div>
+<div id="toast"></div>
+<input type="file" id="fichier" accept="image/*" hidden>
+<input type="file" id="fichierJson" accept="application/json,.json" hidden>
+<datalist id="especes"></datalist>
+
+<script>
+/* ================= Outils ================= */
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+const toInput = x => { if (!x) return ''; const d = new Date(x); return `${ymd(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const fromInput = v => v ? new Date(v).toISOString() : null;
+const fmt = d => new Date(d).toLocaleString('fr-FR', {weekday:'short', day:'numeric', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit'});
+const fmtJour = d => new Date(d).toLocaleDateString('fr-FR', {weekday:'long', day:'numeric', month:'long', year:'numeric'});
+const val = (f, n) => f.elements[n].value.trim();
+const num = s => s === '' ? null : Number(String(s).replace(',', '.'));
+const cardinal = deg => deg == null ? '' : ['N','NE','E','SE','S','SO','O','NO'][Math.round(deg / 45) % 8];
+const FUSEAU = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Paris';
+
+function distKm(a, b, c, d) {
+  const R = 6371, r = Math.PI / 180, x = (c - a) * r, y = (d - b) * r;
+  const h = Math.sin(x/2)**2 + Math.cos(a*r) * Math.cos(c*r) * Math.sin(y/2)**2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function lune(d) {
+  const syn = 29.530588853, ref = Date.UTC(2000, 0, 6, 18, 14);
+  let age = ((d - ref) / 864e5) % syn; if (age < 0) age += syn;
+  const noms = ['Nouvelle lune','Premier croissant','Premier quartier','Gibbeuse croissante','Pleine lune','Gibbeuse décroissante','Dernier quartier','Dernier croissant'];
+  return noms[Math.floor(age / syn * 8 + 0.5) % 8];
+}
+let toastT;
+function toast(msg, ms = 3500) { const t = $('#toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(toastT); toastT = setTimeout(() => t.style.display = 'none', ms); }
+
+const ESPECES = ['Bar','Lieu jaune','Maquereau','Dorade grise','Dorade royale','Sar','Vieille','Mulet','Congre','Seiche','Calamar','Tacaud','Grondin','Chinchard','Raie','Turbot','Sole','Barbue'];
+$('#especes').innerHTML = ESPECES.map(e => `<option value="${e}">`).join('');
+
+/* ================= Stockage (IndexedDB, sur le téléphone) ================= */
+let dbp;
+function db() {
+  if (!dbp) dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('carnet-peche', 1);
+    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore('sorties', {keyPath: 'id'}); d.createObjectStore('photos'); };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+  return dbp;
+}
+const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const store = async (n, m = 'readonly') => (await db()).transaction(n, m).objectStore(n);
+const getAll = async n => req((await store(n)).getAll());
+const get = async (n, k) => req((await store(n)).get(k));
+const put = async (n, v, k) => { const s = await store(n, 'readwrite'); return req(k === undefined ? s.put(v) : s.put(v, k)); };
+const del = async (n, k) => req((await store(n, 'readwrite')).delete(k));
+
+let sorties = [];
+async function sauverSortie(s) {
+  if (!sorties.includes(s)) sorties.push(s);
+  const propre = JSON.parse(JSON.stringify(s, (k, v) => k.startsWith('_') ? undefined : v));
+  await put('sorties', propre);
+  rendre();
+}
+
+/* ================= Météo (Open-Meteo, gratuit, sans clé) ================= */
+const VARS = 'temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,cloud_cover,precipitation';
+async function getMeteo(lat, lng, date) {
+  const t = new Date(new Date(date).getTime() + 30 * 60000); // arrondi à l'heure la plus proche
+  const jour = ymd(t), cle = `${jour}T${pad(t.getHours())}:00`;
+  const q = `latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&start_date=${jour}&end_date=${jour}&hourly=${VARS}&timezone=${encodeURIComponent(FUSEAU)}&wind_speed_unit=kmh`;
+  const bases = ['https://historical-forecast-api.open-meteo.com/v1/forecast', 'https://api.open-meteo.com/v1/forecast', 'https://archive-api.open-meteo.com/v1/archive'];
+  for (const base of bases) {
+    try {
+      const r = await fetch(`${base}?${q}`); if (!r.ok) continue;
+      const h = (await r.json()).hourly; if (!h) continue;
+      const i = h.time.indexOf(cle); if (i < 0 || h.temperature_2m[i] == null) continue;
+      return { temp: h.temperature_2m[i], vent: h.wind_speed_10m[i], dir: cardinal(h.wind_direction_10m[i]),
+               rafales: h.wind_gusts_10m[i], pression: h.pressure_msl[i], nuages: h.cloud_cover[i], pluie: h.precipitation[i] };
+    } catch (e) {}
+  }
+  return null;
+}
+const MF = [['temp','Température (°C)'],['vent','Vent (km/h)'],['dir','Direction du vent'],['rafales','Rafales (km/h)'],['pression','Pression (hPa)'],['nuages','Nuages (%)'],['pluie','Pluie (mm)']];
+const meteoHTML = m => `<h3>Météo <span class="petit" id="meteoEtat"></span></h3><div class="grille">${
+  MF.map(([k, l]) => `<div><label>${l}</label><input name="m_${k}" value="${esc(m?.[k] ?? '')}" ${k === 'dir' ? 'placeholder="ex : NE"' : 'inputmode="decimal"'}></div>`).join('')}</div>`;
+function lireMeteo(f) {
+  const m = {};
+  MF.forEach(([k]) => { const v = val(f, 'm_' + k); m[k] = v === '' ? null : (k === 'dir' ? v.toUpperCase() : num(v)); });
+  return m;
+}
+function meteoAuto(f, lat, lng, date) {
+  const et = $('#meteoEtat'); et.textContent = '(chargement…)';
+  getMeteo(lat, lng, date).then(m => {
+    if (!document.body.contains(f)) return;
+    et.textContent = m ? '(récupérée automatiquement, modifiable)' : '(indisponible : saisis-la à la main)';
+    if (m) MF.forEach(([k]) => { const el = f.elements['m_' + k]; if (el.value === '') el.value = m[k] ?? ''; });
+  });
+}
+
+/* ================= Carte ================= */
+const map = L.map('map', {zoomControl: false}).setView([47.8, -3.5], 7);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}).addTo(map);
+const couche = L.layerGroup().addTo(map);
+function rendre() {
+  couche.clearLayers();
+  for (const s of sorties) {
+    if (!s.prises.length)
+      L.circleMarker([s.lat, s.lng], {radius: 8, color: '#fff', weight: 2, fillColor: '#7f8c8d', fillOpacity: 1, bubblingMouseEvents: false})
+        .on('click', () => formSortie(s, false)).addTo(couche);
+    for (const p of s.prises)
+      L.circleMarker([p.lat ?? s.lat, p.lng ?? s.lng], {radius: 9, color: '#fff', weight: 2, fillColor: '#f28c28', fillOpacity: 1, bubblingMouseEvents: false})
+        .on('click', () => formPrise(s, p, false)).addTo(couche);
+  }
+}
+
+/* ================= Fenêtres ================= */
+function ouvrir(html) {
+  const sh = $('#sheet'); sh.innerHTML = html; sh.style.display = 'block'; $('#voile').style.display = 'block'; sh.scrollTop = 0;
+  const a = $('#annuler'); if (a) a.onclick = fermer;
+}
+function fermer() { $('#sheet').style.display = 'none'; $('#voile').style.display = 'none'; }
+$('#voile').onclick = fermer;
+
+function choisirSurCarte(msg) {
+  return new Promise(res => {
+    fermer();
+    const b = $('#bandeau'); b.querySelector('span').textContent = msg; b.style.display = 'flex';
+    const fin = ll => { b.style.display = 'none'; map.off('click', clic); res(ll); };
+    const clic = e => fin(e.latlng);
+    map.on('click', clic);
+    b.querySelector('button').onclick = () => fin(null);
+  });
+}
+
+/* ================= Photo -> prise ================= */
+function reduire(file, max = 1600) {
+  return new Promise((res, rej) => {
+    const url = URL.createObjectURL(file), img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url); res(c.toDataURL('image/jpeg', 0.82));
+    };
+    img.onerror = rej; img.src = url;
+  });
+}
+
+async function ajouterPrise(file, cible) {
+  toast('Lecture de la photo…');
+  let gps = null, meta = null;
+  try { gps = await exifr.gps(file); } catch (e) {}
+  try { meta = await exifr.parse(file, ['DateTimeOriginal', 'CreateDate']); } catch (e) {}
+  let heure = meta?.DateTimeOriginal || meta?.CreateDate;
+  const dateExif = heure instanceof Date && !isNaN(heure);
+  if (!dateExif) heure = new Date(file.lastModified || Date.now());
+
+  let lat = gps?.latitude, lng = gps?.longitude, src = 'exif';
+  if (lat == null || lng == null) {
+    if (cible) { lat = cible.lat; lng = cible.lng; src = 'sortie'; }
+    else {
+      const ll = await choisirSurCarte("Pas de GPS dans la photo : touche la carte à l'endroit de la prise.");
+      if (!ll) return;
+      lat = ll.lat; lng = ll.lng; src = 'manuel';
+    }
+    toast("Astuce iPhone : dans le sélecteur de photos, touche « Options » et active « Position ».", 6000);
+  }
+  let photo;
+  try { photo = await reduire(file); } catch (e) { toast("Impossible de lire cette image."); return; }
+
+  let s = cible || sorties.find(x => ymd(new Date(x.debut)) === ymd(heure) && distKm(x.lat, x.lng, lat, lng) < 5);
+  if (!s) s = {id: uid(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
+  const p = {id: uid(), heure: heure.toISOString(), lat, lng, gpsSource: src, espece: '', taille: null, poids: null,
+             leurre: s.leurres || '', relache: false, notes: '', meteo: null, _photo: photo};
+  map.setView([lat, lng], Math.max(map.getZoom(), 13));
+  await formPrise(s, p, true);
+  if (!dateExif) toast("Pas de date dans la photo : vérifie l'heure de la prise.", 5000);
+}
+
+const SOURCES = {exif: 'GPS de la photo', manuel: 'placée à la main', sortie: 'position de la sortie'};
+async function formPrise(s, p, nouveau) {
+  const photo = p._photo || (p.photo ? await get('photos', p.photo) : null);
+  ouvrir(`<h2>${nouveau ? 'Nouvelle prise' : esc(p.espece || 'Prise')}</h2>
+    ${photo ? `<img class="photo" src="${photo}">` : ''}
+    <p class="petit">${fmt(p.heure)} · ${SOURCES[p.gpsSource] || ''} · ${lune(new Date(p.heure))}</p>
+    <form id="f">
+      <label>Espèce</label><input name="espece" list="especes" value="${esc(p.espece)}" placeholder="Bar, lieu jaune…">
+      <div class="grille">
+        <div><label>Taille (cm)</label><input name="taille" inputmode="decimal" value="${esc(p.taille ?? '')}"></div>
+        <div><label>Poids (kg)</label><input name="poids" inputmode="decimal" value="${esc(p.poids ?? '')}"></div>
+      </div>
+      <label>Leurre / appât / technique</label><input name="leurre" value="${esc(p.leurre)}">
+      <label>Heure de la prise</label><input type="datetime-local" name="heure" value="${toInput(p.heure)}">
+      <label class="check"><input type="checkbox" name="relache" ${p.relache ? 'checked' : ''}> Remis à l'eau</label>
+      <label>Notes</label><textarea name="notes" rows="2">${esc(p.notes)}</textarea>
+      ${meteoHTML(p.meteo)}
+      <div class="ligne"><button type="button" class="sec" id="annuler">${nouveau ? 'Annuler' : 'Fermer'}</button><button type="submit">Enregistrer</button></div>
+      ${nouveau ? '' : '<div class="ligne"><button type="button" class="sec" id="deplacer">Déplacer</button><button type="button" class="danger" id="suppr">Supprimer</button></div>'}
+    </form>
+    <p class="petit">Sortie : <a href="#" id="voirSortie">${fmtJour(s.debut)}${s.lieu ? ' – ' + esc(s.lieu) : ''}</a></p>`);
+  const f = $('#f');
+  if (!p.meteo) meteoAuto(f, p.lat, p.lng, p.heure);
+
+  f.onsubmit = async e => {
+    e.preventDefault();
+    p.espece = val(f, 'espece'); p.taille = num(val(f, 'taille')); p.poids = num(val(f, 'poids'));
+    p.leurre = val(f, 'leurre'); p.heure = fromInput(val(f, 'heure')) || p.heure;
+    p.relache = f.elements.relache.checked; p.notes = val(f, 'notes');
+    p.meteo = lireMeteo(f); p.lune = lune(new Date(p.heure));
+    if (p._photo) { p.photo = p.id; await put('photos', p._photo, p.id); delete p._photo; }
+    if (!s.prises.includes(p)) s.prises.push(p);
+    if (new Date(p.heure) < new Date(s.debut)) s.debut = p.heure;
+    await sauverSortie(s); fermer(); toast('Prise enregistrée 🎣');
+  };
+  if (!nouveau) {
+    $('#suppr').onclick = async () => {
+      if (!confirm('Supprimer cette prise ?')) return;
+      s.prises = s.prises.filter(x => x !== p);
+      if (p.photo) await del('photos', p.photo);
+      await sauverSortie(s); fermer();
+    };
+    $('#deplacer').onclick = async () => {
+      const ll = await choisirSurCarte('Touche la carte au bon endroit.');
+      if (ll) { p.lat = ll.lat; p.lng = ll.lng; p.gpsSource = 'manuel'; await sauverSortie(s); }
+      formPrise(s, p, false);
+    };
+  }
+  $('#voirSortie').onclick = e => { e.preventDefault(); if (sorties.includes(s)) formSortie(s, false); else toast("Enregistre d'abord la prise."); };
+}
+
+/* ================= Sorties ================= */
+let cible = null;
+function nouvelleSortie() {
+  ouvrir(`<h2>Nouvelle sortie</h2>
+    <p class="petit">Enregistre aussi les sorties sans poisson : sans elles, les statistiques ne voudront rien dire.</p>
+    <div class="ligne"><button id="ici">📍 Ma position actuelle</button></div>
+    <div class="ligne"><button class="sec" id="surCarte">Choisir sur la carte</button></div>
+    <div class="ligne"><button class="sec" id="annuler">Annuler</button></div>`);
+  const creer = (lat, lng) => {
+    const s = {id: uid(), debut: new Date().toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
+    map.setView([lat, lng], Math.max(map.getZoom(), 13)); formSortie(s, true);
+  };
+  $('#ici').onclick = () => {
+    if (!navigator.geolocation) return toast('Position indisponible : choisis sur la carte.');
+    $('#ici').textContent = 'Localisation…';
+    navigator.geolocation.getCurrentPosition(
+      pos => creer(pos.coords.latitude, pos.coords.longitude),
+      () => { $('#ici').textContent = '📍 Ma position actuelle'; toast('Position refusée ou indisponible : choisis sur la carte.'); },
+      {enableHighAccuracy: true, timeout: 15000});
+  };
+  $('#surCarte').onclick = async () => { const ll = await choisirSurCarte("Touche la carte à l'endroit de la sortie."); if (ll) creer(ll.lat, ll.lng); };
+}
+
+function formSortie(s, nouveau) {
+  ouvrir(`<h2>${nouveau ? 'Nouvelle sortie' : 'Sortie du ' + fmtJour(s.debut)}</h2>
+    <form id="f">
+      <label>Lieu</label><input name="lieu" value="${esc(s.lieu)}" placeholder="nom du spot">
+      <div class="grille">
+        <div><label>Début</label><input type="datetime-local" name="debut" value="${toInput(s.debut)}"></div>
+        <div><label>Fin</label><input type="datetime-local" name="fin" value="${toInput(s.fin)}"></div>
+      </div>
+      <label>Leurres / techniques utilisés</label><input name="leurres" value="${esc(s.leurres)}">
+      <label>Notes</label><textarea name="notes" rows="2">${esc(s.notes)}</textarea>
+      ${meteoHTML(s.meteo)}
+      <h3>Prises (${s.prises.length})</h3>
+      ${s.prises.length ? s.prises.map(p => `<div class="item" data-p="${p.id}"><b>${esc(p.espece || '?')}</b> ${p.taille ? esc(p.taille) + ' cm' : ''} <span class="petit">${new Date(p.heure).toLocaleTimeString('fr-FR', {hour: '2-digit', minute: '2-digit'})}</span></div>`).join('')
+                        : '<p class="petit">Aucune prise pour l\'instant (une sortie bredouille, c\'est une info utile aussi).</p>'}
+      <div class="ligne"><button type="button" class="sec" id="ajPhoto">+ Prise (photo)</button><button type="button" class="sec" id="ajSans">+ Sans photo</button></div>
+      <div class="ligne"><button type="button" class="sec" id="annuler">${nouveau ? 'Annuler' : 'Fermer'}</button><button type="submit">Enregistrer</button></div>
+      ${nouveau ? '' : '<div class="ligne"><button type="button" class="danger" id="suppr">Supprimer la sortie</button></div>'}
+    </form>`);
+  const f = $('#f');
+  if (!s.meteo) meteoAuto(f, s.lat, s.lng, s.debut);
+  const lire = () => {
+    s.lieu = val(f, 'lieu'); s.debut = fromInput(val(f, 'debut')) || s.debut; s.fin = fromInput(val(f, 'fin'));
+    s.leurres = val(f, 'leurres'); s.notes = val(f, 'notes'); s.meteo = lireMeteo(f);
+  };
+  f.onsubmit = async e => { e.preventDefault(); lire(); await sauverSortie(s); fermer(); toast('Sortie enregistrée'); };
+  $('#ajPhoto').onclick = () => {
+    cible = s; $('#fichier').value = ''; $('#fichier').click(); // le clic doit partir tout de suite (règle iPhone)
+    lire(); sauverSortie(s);
+  };
+  $('#ajSans').onclick = async () => {
+    lire(); await sauverSortie(s);
+    const now = new Date();
+    const dansSortie = now >= new Date(s.debut) && (!s.fin || now <= new Date(s.fin));
+    formPrise(s, {id: uid(), heure: (dansSortie ? now : new Date(s.debut)).toISOString(), lat: s.lat, lng: s.lng, gpsSource: 'sortie',
+                  espece: '', taille: null, poids: null, leurre: s.leurres || '', relache: false, notes: '', meteo: null}, true);
+  };
+  f.querySelectorAll('[data-p]').forEach(el => el.onclick = () => formPrise(s, s.prises.find(p => p.id === el.dataset.p), false));
+  if (!nouveau) $('#suppr').onclick = async () => {
+    if (!confirm('Supprimer cette sortie et toutes ses prises ?')) return;
+    for (const p of s.prises) if (p.photo) await del('photos', p.photo);
+    sorties = sorties.filter(x => x !== s); await del('sorties', s.id); rendre(); fermer();
+  };
+}
+
+/* ================= Carnet + sauvegarde ================= */
+function carnet() {
+  const tri = [...sorties].sort((a, b) => new Date(b.debut) - new Date(a.debut));
+  const nbP = sorties.reduce((n, s) => n + s.prises.length, 0), nbB = sorties.filter(s => !s.prises.length).length;
+  ouvrir(`<h2>Carnet</h2>
+    <p class="petit">${sorties.length} sortie(s) · ${nbP} prise(s) · ${nbB} bredouille(s)</p>
+    ${tri.map(s => `<div class="item" data-s="${s.id}"><b>${fmtJour(s.debut)}</b>${s.lieu ? ' – ' + esc(s.lieu) : ''}<br>
+      <span class="petit">${s.prises.length ? s.prises.map(p => esc(p.espece || '?') + (p.taille ? ' ' + esc(p.taille) + ' cm' : '')).join(', ') : 'Bredouille'}${
+      s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' km/h' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant.</p>'}
+    <h3>Sauvegarde</h3>
+    <p class="petit">Tes données restent uniquement sur ce téléphone. Exporte ton carnet de temps en temps (un fichier avec les photos) pour ne rien perdre.</p>
+    <div class="ligne"><button class="sec" id="exp">Exporter</button><button class="sec" id="imp">Importer</button></div>
+    <div class="ligne"><button class="sec" id="annuler">Fermer</button></div>`);
+  document.querySelectorAll('[data-s]').forEach(el => el.onclick = () => {
+    const s = sorties.find(x => x.id === el.dataset.s); map.setView([s.lat, s.lng], 14); formSortie(s, false);
+  });
+  $('#exp').onclick = exporter;
+  $('#imp').onclick = () => { $('#fichierJson').value = ''; $('#fichierJson').click(); };
+}
+async function exporter() {
+  toast('Préparation de l\'export…');
+  const photos = {};
+  for (const s of sorties) for (const p of s.prises) if (p.photo) photos[p.photo] = await get('photos', p.photo);
+  const nom = `carnet-peche-${ymd(new Date())}.json`;
+  const blob = new Blob([JSON.stringify({app: 'carnet-peche', version: 1, exporte: new Date().toISOString(), sorties, photos})], {type: 'application/json'});
+  try {
+    const file = new File([blob], nom, {type: 'application/json'});
+    if (navigator.canShare && navigator.canShare({files: [file]})) { await navigator.share({files: [file], title: nom}); return; }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = nom;
+  document.body.appendChild(a); a.click(); a.remove();
+}
+$('#fichierJson').onchange = async e => {
+  const file = e.target.files[0]; if (!file) return;
+  try {
+    const j = JSON.parse(await file.text());
+    if (j.app !== 'carnet-peche' || !Array.isArray(j.sorties)) throw new Error();
+    for (const [k, v] of Object.entries(j.photos || {})) await put('photos', v, k);
+    for (const s of j.sorties) { await put('sorties', s); sorties = sorties.filter(x => x.id !== s.id); sorties.push(s); }
+    rendre(); fermer(); toast(`${j.sorties.length} sortie(s) importée(s)`);
+  } catch (err) { toast("Ce fichier n'est pas un export du carnet."); }
+};
+
+/* ================= Démarrage ================= */
+$('#bPrise').onclick = () => { cible = null; $('#fichier').value = ''; $('#fichier').click(); };
+$('#bSortie').onclick = nouvelleSortie;
+$('#bCarnet').onclick = carnet;
+$('#fichier').onchange = e => { const f = e.target.files[0]; const c = cible; cible = null; if (f) ajouterPrise(f, c); };
+
+(async () => {
+  try { navigator.storage?.persist?.(); } catch (e) {}
+  sorties = await getAll('sorties');
+  rendre();
+  const pts = sorties.flatMap(s => s.prises.length ? s.prises.map(p => [p.lat, p.lng]) : [[s.lat, s.lng]]);
+  if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.3), {maxZoom: 14});
+})();
+</script>
+</body>
+</html>
