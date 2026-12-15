@@ -72,7 +72,8 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '2.3';
+const VERSION = '2.5';
+const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
 /* ================= Outils ================= */
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -203,10 +204,24 @@ const fonds = {
   'Plan': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}),
   'Satellite': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {maxZoom: 19, attribution: 'Imagerie © Esri'}),
 };
+// Couches gratuites du serveur public du SHOM (WMTS, Web Mercator)
+const shom = (couche, zmax, opacite = 1) => L.tileLayer(
+  'https://services.data.shom.fr/INSPIRE/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=' + couche +
+  '&STYLE=normal&TILEMATRIXSET=3857&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=image/png',
+  {maxNativeZoom: zmax, maxZoom: 19, opacity: opacite, attribution: '© Shom'});
 const calques = {
-  'Profondeurs (EMODnet)': L.tileLayer.wms('https://ows.emodnet-bathymetry.eu/wms', {layers: 'emodnet:mean_multicolour', format: 'image/png', transparent: true, opacity: 0.55, attribution: 'EMODnet Bathymetry'}),
-  'Balisage (OpenSeaMap)': L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', {maxZoom: 18, attribution: '© OpenSeaMap'}),
+  'Profondeurs (SHOM)': L.layerGroup([shom('MNT_ATL100m_HOMONIM_PBMA_3857_WMTS', 13, 0.7), shom('MNT_COTIER_MORBIHAN_TANDEM_20m_PBMA_3857_WMTS', 15, 0.7)]),
+  'Fonds détaillés côte (Litto3D)': L.layerGroup([shom('L3D_MAR_PNMI_2012_PYR_3857_WMTS', 17, 0.8), shom('LITTO3D_BZH_2018_2021_PYR_3857_WMTS', 17, 0.8), shom('L3D_MAR_MORBIHAN_2015_PYR_3857_WMTS', 17, 0.8)]),
+  'Nature des fonds (roche, sable…)': shom('NDF_PYR-PNG_WLD_3857_WMTS', 13, 0.6),
+  'Épaves (SHOM)': shom('EPAVES_PYR-PNG_WLD_3857_WMTS', 17),
+  'Balisage (SHOM)': shom('BALISAGE_PYR_PNG_3857_WMTS', 17),
 };
+// Se souvenir des calques choisis
+let calquesActifs = [];
+try { calquesActifs = JSON.parse(localStorage.getItem('calques') || '[]'); } catch (e) {}
+calquesActifs.forEach(n => calques[n] && calques[n].addTo(map));
+const memoCalques = () => { try { localStorage.setItem('calques', JSON.stringify(Object.keys(calques).filter(n => map.hasLayer(calques[n])))); } catch (e) {} };
+map.on('overlayadd overlayremove', memoCalques);
 let fondChoisi = 'Plan';
 try { fondChoisi = localStorage.getItem('fond') || 'Plan'; } catch (e) {}
 (fonds[fondChoisi] || fonds['Plan']).addTo(map);
@@ -309,8 +324,8 @@ async function preparerPrise(file, cible, rang, memo = {}) {
   }
 
   let s = cible || sorties.find(x => ymd(new Date(x.debut)) === ymd(heure) && distKm(x.lat, x.lng, lat, lng) < 5);
-  if (!s) s = {id: uid(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
-  const p = {id: uid(), heure: heure.toISOString(), lat, lng, gpsSource: src, espece: '', taille: null, poids: null,
+  if (!s) s = {id: uid(), auteur: pecheur(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
+  const p = {id: uid(), auteur: pecheur(), heure: heure.toISOString(), lat, lng, gpsSource: src, espece: '', taille: null, poids: null,
              leurre: s.leurres || '', relache: false, notes: '', meteo: null, _photo: photo};
   map.setView([lat, lng], Math.max(map.getZoom(), 13));
   if (!dateExif) setTimeout(() => toast("Pas de date dans la photo : vérifie l'heure de la prise.", 5000), 300);
@@ -323,7 +338,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
   const autre = p.espece && !estPrincipale(p.espece);
   ouvrir(`<h2>${nouveau ? 'Nouvelle prise' + esc(rang) : esc(p.espece || 'Prise')}</h2>
     ${photo ? `<img class="photo" src="${photo}">` : ''}
-    <p class="petit">${fmt(p.heure)} · ${SOURCES[p.gpsSource] || ''} · ${lune(new Date(p.heure))}<br>${mareeTexte(p.heure)}</p>
+    <p class="petit">${fmt(p.heure)}${p.auteur ? ' · par ' + esc(p.auteur) : ''} · ${SOURCES[p.gpsSource] || ''} · ${lune(new Date(p.heure))}<br>${mareeTexte(p.heure)}</p>
     <form id="f">
       <label>Espèce</label>
       <div class="chips">
@@ -441,7 +456,7 @@ function formSortie(s, nouveau) {
     lire(); await sauverSortie(s);
     const now = new Date();
     const dansSortie = now >= new Date(s.debut) && (!s.fin || now <= new Date(s.fin));
-    formPrise(s, {id: uid(), heure: (dansSortie ? now : new Date(s.debut)).toISOString(), lat: s.lat, lng: s.lng, gpsSource: 'sortie',
+    formPrise(s, {id: uid(), auteur: pecheur(), heure: (dansSortie ? now : new Date(s.debut)).toISOString(), lat: s.lat, lng: s.lng, gpsSource: 'sortie',
                   espece: '', taille: null, poids: null, leurre: s.leurres || '', relache: false, notes: '', meteo: null}, true);
   };
   f.querySelectorAll('[data-p]').forEach(el => el.onclick = () => formPrise(s, s.prises.find(p => p.id === el.dataset.p), false));
@@ -480,7 +495,7 @@ async function bredouille() {
       const [a, h] = await Promise.all([getMeteo(ll.lat, ll.lng, quand()), getHoule(ll.lat, ll.lng, quand())]);
       m = Object.assign(m, a || {}, h || {});
     }
-    const sortie = {id: uid(), debut: quand().toISOString(), fin: null, lat: ll.lat, lng: ll.lng, lieu: '', leurres: '', notes: '', meteo: m, prises: []};
+    const sortie = {id: uid(), auteur: pecheur(), debut: quand().toISOString(), fin: null, lat: ll.lat, lng: ll.lng, lieu: '', leurres: '', notes: '', meteo: m, prises: []};
     await sauverSortie(sortie);
     fermer(); toast('Bredouille enregistrée (ça compte aussi pour les statistiques)');
   };
@@ -492,25 +507,32 @@ function carnet() {
   const nbP = sorties.reduce((n, s) => n + s.prises.length, 0), nbB = sorties.filter(s => !s.prises.length).length;
   ouvrir(`<h2>Carnet</h2>
     <p class="petit">${sorties.length} sortie(s) · ${nbP} prise(s) · ${nbB} bredouille(s)</p>
-    ${tri.map(s => `<div class="item" data-s="${s.id}"><b>${fmtJour(s.debut)}</b>${s.lieu ? ' – ' + esc(s.lieu) : ''}<br>
+    ${tri.map(s => `<div class="item" data-s="${s.id}"><b>${fmtJour(s.debut)}</b>${s.lieu ? ' – ' + esc(s.lieu) : ''}${s.auteur ? ' <span class="petit">(' + esc(s.auteur) + ')</span>' : ''}<br>
       <span class="petit">${s.prises.length ? s.prises.map(p => esc(p.espece || '?') + (p.taille ? ' ' + esc(p.taille) + ' cm' : '')).join(', ') : 'Bredouille'}${
       s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' km/h' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant.</p>'}
     <p class="petit">Version ${VERSION}</p>
     <h3>Sauvegarde</h3>
     <p class="petit">Tes données restent uniquement sur ce téléphone. Exporte ton carnet de temps en temps (un fichier avec les photos) pour ne rien perdre.</p>
-    <div class="ligne"><button class="sec" id="exp">Exporter</button><button class="sec" id="imp">Importer</button></div>
+    <label>Ton prénom (pour savoir qui a pris quoi dans les données partagées)</label>
+    <input id="nomPecheur" value="${esc(pecheur())}" placeholder="ex : Pierric">
+    <div class="ligne"><button id="expLeger">📤 Partager mes données (sans photos)</button></div>
+    <div class="ligne"><button class="sec" id="exp">Sauvegarde complète</button><button class="sec" id="imp">📥 Importer</button></div>
+    <p class="petit">Pour combiner deux téléphones : chacun touche « Partager », envoie le fichier à l'autre (AirDrop, WhatsApp…), et l'autre touche « Importer ». Les sorties déjà présentes ne sont pas dupliquées.</p>
     <div class="ligne"><button class="sec" id="annuler">Fermer</button></div>`);
   document.querySelectorAll('[data-s]').forEach(el => el.onclick = () => {
     const s = sorties.find(x => x.id === el.dataset.s); map.setView([s.lat, s.lng], 14); formSortie(s, false);
   });
-  $('#exp').onclick = exporter;
+  $('#exp').onclick = () => exporter(true);
+  $('#expLeger').onclick = () => exporter(false);
+  $('#nomPecheur').onchange = e => { try { localStorage.setItem('pecheur', e.target.value.trim()); } catch (err) {} toast('Prénom enregistré'); };
   $('#imp').onclick = () => { $('#fichierJson').value = ''; $('#fichierJson').click(); };
 }
-async function exporter() {
+async function exporter(avecPhotos) {
   toast('Préparation de l\'export…');
   const photos = {};
-  for (const s of sorties) for (const p of s.prises) if (p.photo) photos[p.photo] = await get('photos', p.photo);
-  const nom = `carnet-peche-${ymd(new Date())}.json`;
+  if (avecPhotos) for (const s of sorties) for (const p of s.prises) if (p.photo) photos[p.photo] = await get('photos', p.photo);
+  const qui = pecheur() ? '-' + norm(pecheur()).replace(/[^a-z0-9]+/g, '-') : '';
+  const nom = `carnet-peche${qui}-${avecPhotos ? 'complet' : 'donnees'}-${ymd(new Date())}.json`;
   const blob = new Blob([JSON.stringify({app: 'carnet-peche', version: 1, exporte: new Date().toISOString(), sorties, photos})], {type: 'application/json'});
   try {
     const file = new File([blob], nom, {type: 'application/json'});
@@ -525,8 +547,17 @@ $('#fichierJson').onchange = async e => {
     const j = JSON.parse(await file.text());
     if (j.app !== 'carnet-peche' || !Array.isArray(j.sorties)) throw new Error();
     for (const [k, v] of Object.entries(j.photos || {})) await put('photos', v, k);
-    for (const s of j.sorties) { await put('sorties', s); sorties = sorties.filter(x => x.id !== s.id); sorties.push(s); }
-    rendre(); fermer(); toast(`${j.sorties.length} sortie(s) importée(s)`);
+    let nouv = 0, maj = 0;
+    for (const s of j.sorties) {
+      const local = sorties.find(x => x.id === s.id);
+      if (local) { // fusion : on garde aussi les prises ajoutées ici depuis le dernier partage
+        const ids = new Set(s.prises.map(p => p.id));
+        s.prises = [...s.prises, ...local.prises.filter(p => !ids.has(p.id))];
+        maj++;
+      } else nouv++;
+      await put('sorties', s); sorties = sorties.filter(x => x.id !== s.id); sorties.push(s);
+    }
+    rendre(); fermer(); toast(`${nouv} nouvelle(s) sortie(s), ${maj} mise(s) à jour`);
   } catch (err) { toast("Ce fichier n'est pas un export du carnet."); }
 };
 
