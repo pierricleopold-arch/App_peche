@@ -72,7 +72,7 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '2.5';
+const VERSION = '2.6';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
 /* ================= Outils ================= */
 const $ = s => document.querySelector(s);
@@ -313,6 +313,13 @@ async function preparerPrise(file, cible, rang, memo = {}) {
   try { photo = await reduire(file); } catch (e) { toast("Impossible de lire cette image" + rang + "."); return null; }
 
   let lat = gps?.latitude, lng = gps?.longitude, src = 'exif';
+  // Photo qui vient d'être prise (moins de 15 min) : l'iPhone retire son GPS, on prend la position actuelle du téléphone
+  const recente = Math.abs(Date.now() - heure.getTime()) < 15 * 60000;
+  if ((lat == null || lng == null) && recente && navigator.geolocation) {
+    toast('Photo prise à l\'instant : localisation du téléphone…');
+    const pos = await new Promise(ok => navigator.geolocation.getCurrentPosition(ok, () => ok(null), {enableHighAccuracy: true, timeout: 15000, maximumAge: 60000}));
+    if (pos) { lat = pos.coords.latitude; lng = pos.coords.longitude; src = 'telephone'; }
+  }
   if (lat == null || lng == null) {
     if (cible) { lat = cible.lat; lng = cible.lng; src = 'sortie'; }
     else {
@@ -326,13 +333,13 @@ async function preparerPrise(file, cible, rang, memo = {}) {
   let s = cible || sorties.find(x => ymd(new Date(x.debut)) === ymd(heure) && distKm(x.lat, x.lng, lat, lng) < 5);
   if (!s) s = {id: uid(), auteur: pecheur(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
   const p = {id: uid(), auteur: pecheur(), heure: heure.toISOString(), lat, lng, gpsSource: src, espece: '', taille: null, poids: null,
-             leurre: s.leurres || '', relache: false, notes: '', meteo: null, _photo: photo};
+             leurre: s.leurres || '', relache: false, notes: '', meteo: null, _photo: photo, _fichier: recente ? file : null};
   map.setView([lat, lng], Math.max(map.getZoom(), 13));
   if (!dateExif) setTimeout(() => toast("Pas de date dans la photo : vérifie l'heure de la prise.", 5000), 300);
   return {s, p};
 }
 
-const SOURCES = {exif: 'GPS de la photo', manuel: 'placée à la main', sortie: 'position de la sortie'};
+const SOURCES = {exif: 'GPS de la photo', manuel: 'placée à la main', sortie: 'position de la sortie', telephone: 'position du téléphone'};
 async function formPrise(s, p, nouveau, fini, rang = '') {
   const photo = p._photo || (p.photo ? await get('photos', p.photo) : null);
   const autre = p.espece && !estPrincipale(p.espece);
@@ -356,6 +363,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
       <label>Notes</label><textarea name="notes" rows="2">${esc(p.notes)}</textarea>
       ${meteoHTML(p.meteo)}
       <div class="ligne"><button type="button" class="sec" id="annuler">${rang ? 'Passer' : nouveau ? 'Annuler' : 'Fermer'}</button><button type="submit">Enregistrer</button></div>
+      ${p._fichier && navigator.canShare && navigator.canShare({files: [p._fichier]}) ? '<div class="ligne"><button type="button" class="sec" id="galerie">📲 Enregistrer aussi dans Photos</button></div>' : ''}
       ${rang ? '<div class="ligne"><button type="button" class="sec" id="stop">Arrêter l\'import</button></div>' : ''}
       ${nouveau ? '' : '<div class="ligne"><button type="button" class="sec" id="deplacer">Déplacer</button><button type="button" class="danger" id="suppr">Supprimer</button></div>'}
     </form>
@@ -377,12 +385,16 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
     p.leurre = val(f, 'leurre'); p.heure = fromInput(val(f, 'heure')) || p.heure;
     p.relache = f.elements.relache.checked; p.notes = val(f, 'notes');
     p.meteo = lireMeteo(f); p.lune = lune(new Date(p.heure));
-    if (p._photo) { p.photo = p.id; await put('photos', p._photo, p.id); delete p._photo; }
+    if (p._photo) { p.photo = p.id; await put('photos', p._photo, p.id); delete p._photo; } delete p._fichier;
     if (!s.prises.includes(p)) s.prises.push(p);
     if (new Date(p.heure) < new Date(s.debut)) s.debut = p.heure;
     await sauverSortie(s); surFermeture = null; fermer(); toast('Prise enregistrée 🎣');
     if (fini) fini('ok');
   };
+  const bg = $('#galerie');
+  if (bg) bg.onclick = () => navigator.share({files: [p._fichier]})
+    .then(() => { bg.textContent = '✅ Envoyée vers Photos'; bg.disabled = true; })
+    .catch(e => { if (e.name !== 'AbortError') toast("Impossible d'ouvrir le partage."); });
   if (!nouveau) {
     $('#suppr').onclick = async () => {
       if (!confirm('Supprimer cette prise ?')) return;
