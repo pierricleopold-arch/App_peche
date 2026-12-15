@@ -47,6 +47,7 @@ input,select,textarea{width:100%;font:inherit;font-size:16px;padding:9px;border:
 #bandeau button{background:#fff;color:var(--bleu);padding:8px 12px}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(80px + env(safe-area-inset-bottom));background:rgba(20,30,40,.92);color:#fff;padding:10px 14px;border-radius:12px;z-index:3000;max-width:90%;font-size:14px;display:none;text-align:center}
 a{color:var(--bleu)}
+.pt{border:2px solid #fff;border-radius:50%;color:#fff;font:700 12px/1 -apple-system,sans-serif;display:flex;align-items:center;justify-content:center;box-shadow:0 1px 3px rgba(0,0,0,.4)}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
 .chip{background:#fff;color:#1b2733;border:2px solid var(--c);padding:9px 13px;font-weight:600}
 .chip.on{background:var(--c);color:#fff}
@@ -73,7 +74,9 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '2.8';
+const VERSION = '2.9';
+const nb = p => Math.max(1, Math.min(10, Number(p && p.nombre) || 1));   // nombre de poissons d'une prise (1 à 10)
+const nbTxt = p => nb(p) > 1 ? ` ×${nb(p) === 10 ? '10+' : nb(p)}` : '';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
 /* ================= Outils ================= */
 const $ = s => document.querySelector(s);
@@ -249,7 +252,10 @@ function rendre() {
       L.circleMarker([s.lat, s.lng], {radius: 8, color: '#fff', weight: 2, fillColor: COUL_BRED, fillOpacity: 1, bubblingMouseEvents: false})
         .on('click', () => formSortie(s, false)).addTo(couche);
     for (const p of s.prises)
-      L.circleMarker([p.lat ?? s.lat, p.lng ?? s.lng], {radius: 9, color: '#fff', weight: 2, fillColor: couleur(p.espece), fillOpacity: 1, bubblingMouseEvents: false})
+      (nb(p) > 1
+        ? L.marker([p.lat ?? s.lat, p.lng ?? s.lng], {icon: L.divIcon({className: '', iconSize: [0, 0],
+            html: (t => `<div class="pt" style="background:${couleur(p.espece)};width:${t}px;height:${t}px;margin:-${t / 2}px 0 0 -${t / 2}px">${nb(p) === 10 ? '10+' : nb(p)}</div>`)(20 + nb(p) * 1.6)})})
+        : L.circleMarker([p.lat ?? s.lat, p.lng ?? s.lng], {radius: 9, color: '#fff', weight: 2, fillColor: couleur(p.espece), fillOpacity: 1, bubblingMouseEvents: false}))
         .on('click', () => formPrise(s, p, false)).addTo(couche);
   }
 }
@@ -350,12 +356,20 @@ async function entrainer(espece, files) {
     try { const d = await reduire(files[i], 448); await ajouterEmpreinte({id: 'ent_' + uid(), espece, v: await empreinteDe(d), source: 'entrainement'}); ok++; }
     catch (e) { /* photo illisible : on passe */ }
   }
-  toast(`✅ ${ok} photo(s) de ${espece} apprise(s)`, 5000);
+  const total = (await lesEmpreintes()).filter(x => x.espece === espece).length;
+  toast(`✅ ${ok} photo(s) de ${espece} apprise(s) — l'IA connaît maintenant ${total} photo(s) de ${espece}`, 6000);
   if ($('#iaCompte')) $('#iaCompte').innerHTML = await iaResume();
 }
 async function iaResume() {
   const l = await lesEmpreintes();
-  return ESPECES_IA.map(e => `${e} : <b>${l.filter(x => x.espece === e).length}</b>`).join(' · ');
+  document.querySelectorAll('[data-ia]').forEach(b => {
+    const n = l.filter(x => x.espece === b.dataset.ia).length;
+    b.innerHTML = `+ ${b.dataset.ia} <span style="opacity:.75">(${n} photo${n > 1 ? 's' : ''})</span>`;
+  });
+  return ESPECES_IA.map(e => {
+    const t = l.filter(x => x.espece === e), ent = t.filter(x => x.source === 'entrainement').length;
+    return `${e} : <b>${t.length}</b> <span class="petit">(${ent} entraînement + ${t.length - ent} prises)</span>`;
+  }).join('<br>');
 }
 
 /* ================= Photo -> prise ================= */
@@ -440,8 +454,11 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
       </div>
       <input name="espece" list="especes" value="${esc(p.espece)}" placeholder="Nom de l'espèce" style="${autre ? '' : 'display:none'}">
       ${nouveau && photo ? '<p class="petit" id="iaInfo">🤖 Reconnaissance…</p>' : ''}
+      <label>Nombre de poissons sur cette prise : <b id="nbVal">${nb(p) === 10 ? '10+' : nb(p)}</b></label>
+      <input type="range" name="nombre" min="1" max="10" step="1" value="${nb(p)}" style="padding:0">
+      <p class="petit" style="margin:2px 0 0">1 = un seul poisson · 10 = vraiment beaucoup au même endroit</p>
       <div class="grille">
-        <div><label>Taille (cm)</label><input name="taille" inputmode="decimal" value="${esc(p.taille ?? '')}"></div>
+        <div><label>Taille (cm, du plus beau)</label><input name="taille" inputmode="decimal" value="${esc(p.taille ?? '')}"></div>
         <div><label>Poids (kg)</label><input name="poids" inputmode="decimal" value="${esc(p.poids ?? '')}"></div>
       </div>
       <label>Leurre / appât / technique</label><input name="leurre" value="${esc(p.leurre)}">
@@ -459,6 +476,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
   if (fini) surFermeture = () => fini('annule');
   if (rang) $('#stop').onclick = () => { surFermeture = null; fermer(); fini('stop'); };
   const champEsp = f.elements.espece;
+  f.elements.nombre.oninput = e => { $('#nbVal').textContent = e.target.value === '10' ? '10+' : e.target.value; };
   let toucheEspece = false;
   const choisirChip = esp => { const b = f.querySelector(`.chip[data-esp="${esp}"]`); if (!b) return; f.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === b)); champEsp.value = esp; champEsp.style.display = 'none'; };
   if (nouveau && photo) reconnaitre(photo).then(r => {
@@ -480,7 +498,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
     e.preventDefault();
     p.espece = val(f, 'espece'); p.taille = num(val(f, 'taille')); p.poids = num(val(f, 'poids'));
     p.leurre = val(f, 'leurre'); p.heure = fromInput(val(f, 'heure')) || p.heure;
-    p.relache = f.elements.relache.checked; p.notes = val(f, 'notes');
+    p.relache = f.elements.relache.checked; p.notes = val(f, 'notes'); p.nombre = Number(f.elements.nombre.value) || 1;
     p.meteo = lireMeteo(f); p.lune = lune(new Date(p.heure));
     if (p._photo) { p.photo = p.id; await put('photos', p._photo, p.id); delete p._photo; } delete p._fichier;
     if (!s.prises.includes(p)) s.prises.push(p);
@@ -545,7 +563,7 @@ function formSortie(s, nouveau) {
       <label>Notes</label><textarea name="notes" rows="2">${esc(s.notes)}</textarea>
       ${meteoHTML(s.meteo)}
       <h3>Prises (${s.prises.length})</h3>
-      ${s.prises.length ? s.prises.map(p => `<div class="item" data-p="${p.id}"><b>${esc(p.espece || '?')}</b> ${p.taille ? esc(p.taille) + ' cm' : ''} <span class="petit">${new Date(p.heure).toLocaleTimeString('fr-FR', {hour: '2-digit', minute: '2-digit'})}</span></div>`).join('')
+      ${s.prises.length ? s.prises.map(p => `<div class="item" data-p="${p.id}"><b>${esc(p.espece || '?')}${nbTxt(p)}</b> ${p.taille ? esc(p.taille) + ' cm' : ''} <span class="petit">${new Date(p.heure).toLocaleTimeString('fr-FR', {hour: '2-digit', minute: '2-digit'})}</span></div>`).join('')
                         : '<p class="petit">Aucune prise pour l\'instant (une sortie bredouille, c\'est une info utile aussi).</p>'}
       <div class="ligne"><button type="button" class="sec" id="ajPhoto">+ Prise (photo)</button><button type="button" class="sec" id="ajSans">+ Sans photo</button></div>
       <div class="ligne"><button type="button" class="sec" id="annuler">${nouveau ? 'Annuler' : 'Fermer'}</button><button type="submit">Enregistrer</button></div>
@@ -618,10 +636,10 @@ function carnet() {
   ouvrir(`<h2>Carnet</h2>
     <p class="petit">${sorties.length} sortie(s) · ${nbP} prise(s) · ${nbB} bredouille(s)</p>
     ${tri.map(s => `<div class="item" data-s="${s.id}"><b>${fmtJour(s.debut)}</b>${s.lieu ? ' – ' + esc(s.lieu) : ''}${s.auteur ? ' <span class="petit">(' + esc(s.auteur) + ')</span>' : ''}<br>
-      <span class="petit">${s.prises.length ? s.prises.map(p => esc(p.espece || '?') + (p.taille ? ' ' + esc(p.taille) + ' cm' : '')).join(', ') : 'Bredouille'}${
+      <span class="petit">${s.prises.length ? s.prises.map(p => esc(p.espece || '?') + nbTxt(p) + (p.taille ? ' ' + esc(p.taille) + ' cm' : '')).join(', ') : 'Bredouille'}${
       s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' km/h' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant.</p>'}
     <h3>🤖 Reconnaissance des poissons</h3>
-    <p class="petit">Photos apprises — <span id="iaCompte">…</span></p>
+    <p class="petit">Photos apprises par l'IA :<br><span id="iaCompte">…</span></p>
     <p class="petit">Sélectionne d'un coup plusieurs photos d'une même espèce (idéalement 20 à 30, variées : dans la main, sur le pont, à l'épuisette…). Seule une « empreinte » légère est gardée, pas la photo, et aucune prise n'est créée.</p>
     <div class="chips">${ESPECES_IA.map(e => `<button type="button" class="chip" data-ia="${e}" style="--c:${couleur(e)}">+ ${e}</button>`).join('')}</div>
     <p class="petit">Version ${VERSION}</p>
@@ -789,7 +807,8 @@ function afficherResultats(candidats, z) {
   const top = candidats.slice(0, 5);
   const prises = top.flatMap(c => c.s.prises);
   const avecPrise = top.filter(c => c.s.prises.length).length;
-  const parEsp = {}; prises.forEach(p => { const e = p.espece || '?'; parEsp[e] = (parEsp[e] || 0) + 1; });
+  const parEsp = {}; prises.forEach(p => { const e = p.espece || '?'; parEsp[e] = (parEsp[e] || 0) + nb(p); });
+  const nbPoissons = prises.reduce((n, p) => n + nb(p), 0);
   const plusBeau = prises.filter(p => p.taille).sort((a, b) => b.taille - a.taille)[0];
   const pts = [];
   top.forEach(c => c.s.prises.forEach(p => {
@@ -797,7 +816,7 @@ function afficherResultats(candidats, z) {
     pts.push([p.lat, p.lng]);
   }));
   zoneRes.innerHTML = `<h3>Tes ${top.length} sortie(s) les plus ressemblantes</h3>
-    <p><b>${avecPrise}/${top.length}</b> avec au moins une prise · <b>${prises.length}</b> poisson(s)${
+    <p><b>${avecPrise}/${top.length}</b> avec au moins une prise · <b>${nbPoissons}</b> poisson(s)${
       Object.keys(parEsp).length ? ' : ' + Object.entries(parEsp).map(([e, n]) => `${esc(e)} ×${n}`).join(', ') : ''}${
       plusBeau ? `<br>Plus beau : ${esc(plusBeau.espece)} ${esc(plusBeau.taille)} cm` : ''}</p>
     ${candidats.length < 10 ? `<p class="petit">⚠️ Seulement ${candidats.length} sortie(s) dans cette zone : c'est une indication, pas encore une statistique.</p>` : ''}
@@ -806,7 +825,7 @@ function afficherResultats(candidats, z) {
       const pct = isFinite(c.d) ? Math.round(100 / (1 + c.d * c.d)) : 0;
       return `<div class="item" data-s="${c.s.id}"><b>${fmtJour(c.s.debut)}</b> · ressemblance ${pct} %<br>
         <span class="petit">Coef ${mar.coef}, ${fmtDtPM(mar.dtPM)} · vent ${esc(m.dir || '?')} ${m.vent ?? '?'} km/h · houle ${m.houle ?? '?'} m · nuages ${m.nuages ?? '?'} %</span><br>
-        ${c.s.prises.length ? c.s.prises.map(p => `<span style="color:${couleur(p.espece)}">●</span> ${esc(p.espece || '?')}${p.taille ? ' ' + esc(p.taille) + ' cm' : ''} (${fmtDtPM(Maree.situation(p.heure).dtPM)})`).join(', ') : '<span class="petit">Bredouille</span>'}</div>`;
+        ${c.s.prises.length ? c.s.prises.map(p => `<span style="color:${couleur(p.espece)}">●</span> ${esc(p.espece || '?')}${nbTxt(p)}${p.taille ? ' ' + esc(p.taille) + ' cm' : ''} (${fmtDtPM(Maree.situation(p.heure).dtPM)})`).join(', ') : '<span class="petit">Bredouille</span>'}</div>`;
     }).join('')}
     ${pts.length ? '<div class="ligne"><button type="button" id="voirCarte">Voir les spots sur la carte</button></div>' : ''}`;
   zoneRes.querySelectorAll('[data-s]').forEach(el => el.onclick = () => { const s = sorties.find(x => x.id === el.dataset.s); map.setView([s.lat, s.lng], 14); formSortie(s, false); });
