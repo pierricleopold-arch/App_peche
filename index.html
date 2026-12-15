@@ -69,10 +69,11 @@ a{color:var(--bleu)}
 <div id="toast"></div>
 <input type="file" id="fichier" accept="image/*" multiple hidden>
 <input type="file" id="fichierJson" accept="application/json,.json" hidden>
+<input type="file" id="fichierIA" accept="image/*" multiple hidden>
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '2.7';
+const VERSION = '2.8';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
 /* ================= Outils ================= */
 const $ = s => document.querySelector(s);
@@ -116,8 +117,13 @@ const couleur = e => (ESPECES_PRINC.find(([n]) => norm(n) === norm(e)) || [0, CO
 let dbp;
 function db() {
   if (!dbp) dbp = new Promise((res, rej) => {
-    const r = indexedDB.open('carnet-peche', 1);
-    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore('sorties', {keyPath: 'id'}); d.createObjectStore('photos'); };
+    const r = indexedDB.open('carnet-peche', 2);
+    r.onupgradeneeded = () => {
+      const d = r.result, noms = d.objectStoreNames;
+      if (!noms.contains('sorties')) d.createObjectStore('sorties', {keyPath: 'id'});
+      if (!noms.contains('photos')) d.createObjectStore('photos');
+      if (!noms.contains('empreintes')) d.createObjectStore('empreintes', {keyPath: 'id'}); // reconnaissance des poissons
+    };
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   });
   return dbp;
@@ -290,6 +296,68 @@ function localiser() {
   });
 }
 
+/* ================= Reconnaissance des poissons (MobileNet + plus proches voisins) ================= */
+const ESPECES_IA = ['Bar', 'Lieu jaune', 'Pagre'];   // espèces reconnues ; si l'IA hésite → Bar
+const ESPECE_DEFAUT = 'Bar';
+let iaPromesse = null, empreintes = null;
+const chargerScript = src => new Promise((ok, ko) => { const e = document.createElement('script'); e.src = src; e.onload = ok; e.onerror = () => ko(new Error('script ' + src)); document.head.appendChild(e); });
+function chargerIA() {
+  if (!iaPromesse) iaPromesse = (async () => {
+    if (!window.tf) await chargerScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+    if (!window.mobilenet) await chargerScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js');
+    return mobilenet.load({version: 2, alpha: 1.0});
+  })().catch(e => { iaPromesse = null; throw e; });
+  return iaPromesse;
+}
+const chargerImage = src => new Promise((ok, ko) => { const im = new Image(); im.onload = () => ok(im); im.onerror = ko; im.src = src; });
+async function empreinteDe(dataUrl) {
+  const modele = await chargerIA(), img = await chargerImage(dataUrl);
+  const t = modele.infer(img, true), v = Array.from(await t.data()); t.dispose();
+  const n = Math.hypot(...v) || 1;
+  return v.map(x => Math.round(x / n * 1e4) / 1e4); // vecteur normé (cosinus = produit scalaire)
+}
+async function lesEmpreintes() { if (!empreintes) empreintes = await getAll('empreintes'); return empreintes; }
+async function ajouterEmpreinte(e) { await put('empreintes', e); const l = await lesEmpreintes(); const i = l.findIndex(x => x.id === e.id); if (i >= 0) l[i] = e; else l.push(e); }
+async function retirerEmpreinte(id) { await del('empreintes', id); empreintes = (await lesEmpreintes()).filter(x => x.id !== id); }
+// k plus proches voisins (similarité cosinus) → {espece, confiance}
+async function reconnaitre(dataUrl) {
+  const base = (await lesEmpreintes()).filter(e => ESPECES_IA.includes(e.espece));
+  const parEsp = {}; base.forEach(e => parEsp[e.espece] = (parEsp[e.espece] || 0) + 1);
+  if (Object.keys(parEsp).length < 2) return null;  // il faut au moins 2 espèces apprises
+  const v = await empreinteDe(dataUrl);
+  const voisins = base.map(e => ({e, sim: e.v.reduce((acc, x, i) => acc + x * v[i], 0)})).sort((a, b) => b.sim - a.sim).slice(0, 7);
+  const votes = {}; let total = 0;
+  voisins.forEach(({e, sim}) => { const w = Math.max(sim, 0) ** 4; votes[e.espece] = (votes[e.espece] || 0) + w; total += w; });
+  const [espece, score] = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
+  return {espece, confiance: total ? score / total : 0};
+}
+// Une prise enregistrée avec une photo et une espèce reconnue enrichit la base
+async function apprendreDePrise(p, dataUrl) {
+  const id = 'prise_' + p.id;
+  try {
+    if (!dataUrl || !ESPECES_IA.some(e => norm(e) === norm(p.espece))) { if ((await lesEmpreintes()).some(x => x.id === id)) await retirerEmpreinte(id); return; }
+    const exist = (await lesEmpreintes()).find(x => x.id === id);
+    if (exist) { if (exist.espece !== p.espece) await ajouterEmpreinte({...exist, espece: ESPECES_IA.find(e => norm(e) === norm(p.espece))}); return; }
+    await ajouterEmpreinte({id, espece: ESPECES_IA.find(e => norm(e) === norm(p.espece)), v: await empreinteDe(dataUrl), source: 'prise'});
+  } catch (e) { /* sans réseau ou sans modèle : on réessaiera plus tard */ }
+}
+async function entrainer(espece, files) {
+  toast('Chargement du modèle de reconnaissance (la première fois peut prendre un moment)…', 15000);
+  try { await chargerIA(); } catch (e) { return toast('Impossible de charger le modèle de reconnaissance (connexion ?) : ' + e.message, 10000); }
+  let ok = 0;
+  for (let i = 0; i < files.length; i++) {
+    toast(`Apprentissage ${espece} : ${i + 1}/${files.length}…`, 15000);
+    try { const d = await reduire(files[i], 448); await ajouterEmpreinte({id: 'ent_' + uid(), espece, v: await empreinteDe(d), source: 'entrainement'}); ok++; }
+    catch (e) { /* photo illisible : on passe */ }
+  }
+  toast(`✅ ${ok} photo(s) de ${espece} apprise(s)`, 5000);
+  if ($('#iaCompte')) $('#iaCompte').innerHTML = await iaResume();
+}
+async function iaResume() {
+  const l = await lesEmpreintes();
+  return ESPECES_IA.map(e => `${e} : <b>${l.filter(x => x.espece === e).length}</b>`).join(' · ');
+}
+
 /* ================= Photo -> prise ================= */
 function reduire(file, max = 1600) {
   return new Promise((res, rej) => {
@@ -359,6 +427,7 @@ async function preparerPrise(file, cible, rang, memo = {}) {
 const SOURCES = {exif: 'GPS de la photo', manuel: 'placée à la main', sortie: 'position de la sortie', telephone: 'position du téléphone'};
 async function formPrise(s, p, nouveau, fini, rang = '') {
   const photo = p._photo || (p.photo ? await get('photos', p.photo) : null);
+  if (nouveau && !p.espece) p.espece = ESPECE_DEFAUT; // le bar est présélectionné
   const autre = p.espece && !estPrincipale(p.espece);
   ouvrir(`<h2>${nouveau ? 'Nouvelle prise' + esc(rang) : esc(p.espece || 'Prise')}</h2>
     ${photo ? `<img class="photo" src="${photo}">` : ''}
@@ -370,6 +439,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
         <button type="button" class="chip${autre ? ' on' : ''}" data-esp="" style="--c:${COUL_AUTRE}">Autre</button>
       </div>
       <input name="espece" list="especes" value="${esc(p.espece)}" placeholder="Nom de l'espèce" style="${autre ? '' : 'display:none'}">
+      ${nouveau && photo ? '<p class="petit" id="iaInfo">🤖 Reconnaissance…</p>' : ''}
       <div class="grille">
         <div><label>Taille (cm)</label><input name="taille" inputmode="decimal" value="${esc(p.taille ?? '')}"></div>
         <div><label>Poids (kg)</label><input name="poids" inputmode="decimal" value="${esc(p.poids ?? '')}"></div>
@@ -389,7 +459,17 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
   if (fini) surFermeture = () => fini('annule');
   if (rang) $('#stop').onclick = () => { surFermeture = null; fermer(); fini('stop'); };
   const champEsp = f.elements.espece;
+  let toucheEspece = false;
+  const choisirChip = esp => { const b = f.querySelector(`.chip[data-esp="${esp}"]`); if (!b) return; f.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === b)); champEsp.value = esp; champEsp.style.display = 'none'; };
+  if (nouveau && photo) reconnaitre(photo).then(r => {
+    const info = $('#iaInfo'); if (!info || !document.body.contains(f)) return;
+    if (!r) { info.textContent = '🤖 Reconnaissance pas encore entraînée (Carnet → Reconnaissance des poissons).'; return; }
+    const pct = Math.round(r.confiance * 100);
+    if (r.confiance >= 0.6) { info.textContent = `🤖 ${r.espece} ? (${pct} %)`; if (!toucheEspece) choisirChip(r.espece); }
+    else info.textContent = `🤖 Pas sûr (${r.espece} ${pct} %) : ${ESPECE_DEFAUT} par défaut.`;
+  }).catch(e => { const info = $('#iaInfo'); if (info) info.textContent = '🤖 Reconnaissance indisponible (' + (e.message || 'modèle non chargé') + ').'; });
   f.querySelectorAll('.chip').forEach(b => b.onclick = () => {
+    toucheEspece = true;
     f.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === b));
     if (b.dataset.esp) { champEsp.value = b.dataset.esp; champEsp.style.display = 'none'; }
     else { if (estPrincipale(champEsp.value)) champEsp.value = ''; champEsp.style.display = ''; champEsp.focus(); }
@@ -406,6 +486,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
     if (!s.prises.includes(p)) s.prises.push(p);
     if (new Date(p.heure) < new Date(s.debut)) s.debut = p.heure;
     await sauverSortie(s); surFermeture = null; fermer(); toast('Prise enregistrée 🎣');
+    apprendreDePrise(p, photo); // en arrière-plan
     if (fini) fini('ok');
   };
   const bg = $('#galerie');
@@ -415,7 +496,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
   if (!nouveau) {
     $('#suppr').onclick = async () => {
       if (!confirm('Supprimer cette prise ?')) return;
-      s.prises = s.prises.filter(x => x !== p);
+      s.prises = s.prises.filter(x => x !== p); retirerEmpreinte('prise_' + p.id).catch(() => {});
       if (p.photo) await del('photos', p.photo);
       await sauverSortie(s); fermer();
     };
@@ -539,6 +620,10 @@ function carnet() {
     ${tri.map(s => `<div class="item" data-s="${s.id}"><b>${fmtJour(s.debut)}</b>${s.lieu ? ' – ' + esc(s.lieu) : ''}${s.auteur ? ' <span class="petit">(' + esc(s.auteur) + ')</span>' : ''}<br>
       <span class="petit">${s.prises.length ? s.prises.map(p => esc(p.espece || '?') + (p.taille ? ' ' + esc(p.taille) + ' cm' : '')).join(', ') : 'Bredouille'}${
       s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' km/h' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant.</p>'}
+    <h3>🤖 Reconnaissance des poissons</h3>
+    <p class="petit">Photos apprises — <span id="iaCompte">…</span></p>
+    <p class="petit">Sélectionne d'un coup plusieurs photos d'une même espèce (idéalement 20 à 30, variées : dans la main, sur le pont, à l'épuisette…). Seule une « empreinte » légère est gardée, pas la photo, et aucune prise n'est créée.</p>
+    <div class="chips">${ESPECES_IA.map(e => `<button type="button" class="chip" data-ia="${e}" style="--c:${couleur(e)}">+ ${e}</button>`).join('')}</div>
     <p class="petit">Version ${VERSION}</p>
     <h3>Sauvegarde</h3>
     <p class="petit">Tes données restent uniquement sur ce téléphone. Exporte ton carnet de temps en temps (un fichier avec les photos) pour ne rien perdre.</p>
@@ -551,6 +636,8 @@ function carnet() {
   document.querySelectorAll('[data-s]').forEach(el => el.onclick = () => {
     const s = sorties.find(x => x.id === el.dataset.s); map.setView([s.lat, s.lng], 14); formSortie(s, false);
   });
+  iaResume().then(h => { if ($('#iaCompte')) $('#iaCompte').innerHTML = h; });
+  document.querySelectorAll('[data-ia]').forEach(b => b.onclick = () => { iaCible = b.dataset.ia; $('#fichierIA').value = ''; $('#fichierIA').click(); });
   $('#exp').onclick = () => exporter(true);
   $('#expLeger').onclick = () => exporter(false);
   $('#nomPecheur').onchange = e => { try { localStorage.setItem('pecheur', e.target.value.trim()); } catch (err) {} toast('Prénom enregistré'); };
@@ -562,7 +649,8 @@ async function exporter(avecPhotos) {
   if (avecPhotos) for (const s of sorties) for (const p of s.prises) if (p.photo) photos[p.photo] = await get('photos', p.photo);
   const qui = pecheur() ? '-' + norm(pecheur()).replace(/[^a-z0-9]+/g, '-') : '';
   const nom = `carnet-peche${qui}-${avecPhotos ? 'complet' : 'donnees'}-${ymd(new Date())}.json`;
-  const blob = new Blob([JSON.stringify({app: 'carnet-peche', version: 1, exporte: new Date().toISOString(), sorties, photos})], {type: 'application/json'});
+  const emp = await lesEmpreintes();
+  const blob = new Blob([JSON.stringify({app: 'carnet-peche', version: 1, exporte: new Date().toISOString(), sorties, photos, empreintes: emp})], {type: 'application/json'});
   try {
     const file = new File([blob], nom, {type: 'application/json'});
     if (navigator.canShare && navigator.canShare({files: [file]})) { await navigator.share({files: [file], title: nom}); return; }
@@ -576,6 +664,7 @@ $('#fichierJson').onchange = async e => {
     const j = JSON.parse(await file.text());
     if (j.app !== 'carnet-peche' || !Array.isArray(j.sorties)) throw new Error();
     for (const [k, v] of Object.entries(j.photos || {})) await put('photos', v, k);
+    for (const e of (j.empreintes || [])) await ajouterEmpreinte(e);
     let nouv = 0, maj = 0;
     for (const s of j.sorties) {
       const local = sorties.find(x => x.id === s.id);
@@ -730,6 +819,8 @@ $('#bPrise').onclick = () => { cible = null; $('#fichier').value = ''; $('#fichi
 $('#bBred').onclick = bredouille;
 $('#bCarnet').onclick = carnet;
 $('#bPars').onclick = jePars;
+let iaCible = null;
+$('#fichierIA').onchange = e => { const fs = [...(e.target.files || [])]; if (fs.length && iaCible) entrainer(iaCible, fs); };
 $('#fichier').onchange = e => {
   const fs = [...(e.target.files || [])]; const c = cible; cible = null;
   if (!fs.length) return toast("Aucune photo reçue par l'appli.", 6000);
