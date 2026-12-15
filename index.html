@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
 <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js"></script>
+<script src="maree.js"></script>
 <style>
 :root{--bleu:#0b3d5c;--orange:#f28c28}
 *{box-sizing:border-box}
@@ -22,6 +23,7 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,"Seg
 .leaflet-bottom{bottom:calc(68px + env(safe-area-inset-bottom))}
 #barre{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:10px 10px calc(10px + env(safe-area-inset-bottom));background:rgba(255,255,255,.96);box-shadow:0 -2px 10px rgba(0,0,0,.15);z-index:1000}
 #barre button{flex:1}
+#barre button{font-size:13.5px;padding:12px 4px}
 button{font:inherit;font-size:15px;border:0;border-radius:12px;padding:12px 8px;background:var(--bleu);color:#fff;font-weight:600;cursor:pointer}
 button.sec{background:#e3e9ee;color:var(--bleu)}
 button.danger{background:#c0392b}
@@ -44,6 +46,12 @@ input,select,textarea{width:100%;font:inherit;font-size:16px;padding:9px;border:
 #bandeau button{background:#fff;color:var(--bleu);padding:8px 12px}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(80px + env(safe-area-inset-bottom));background:rgba(20,30,40,.92);color:#fff;padding:10px 14px;border-radius:12px;z-index:3000;max-width:90%;font-size:14px;display:none;text-align:center}
 a{color:var(--bleu)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.chip{background:#fff;color:#1b2733;border:2px solid var(--c);padding:9px 13px;font-weight:600}
+.chip.on{background:var(--c);color:#fff}
+.legende{background:rgba(255,255,255,.92);padding:6px 9px;border-radius:10px;font-size:12px;line-height:1.6;box-shadow:0 1px 5px rgba(0,0,0,.2);margin-top:calc(10px + env(safe-area-inset-top))!important}
+.legende i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;border:1px solid #fff}
+.leaflet-top.leaflet-right{margin-top:env(safe-area-inset-top)}
 </style>
 </head>
 <body>
@@ -52,12 +60,13 @@ a{color:var(--bleu)}
 <div id="barre">
   <button id="bPrise">📷 Prise</button>
   <button id="bSortie" class="sec">🎣 Sortie</button>
+  <button id="bPars" class="sec">🧭 Je pars</button>
   <button id="bCarnet" class="sec">📋 Carnet</button>
 </div>
 <div id="voile"></div>
 <div id="sheet"></div>
 <div id="toast"></div>
-<input type="file" id="fichier" accept="image/*" hidden>
+<input type="file" id="fichier" accept="image/*" multiple hidden>
 <input type="file" id="fichierJson" accept="application/json,.json" hidden>
 <datalist id="especes"></datalist>
 
@@ -91,8 +100,14 @@ function lune(d) {
 let toastT;
 function toast(msg, ms = 3500) { const t = $('#toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(toastT); toastT = setTimeout(() => t.style.display = 'none', ms); }
 
-const ESPECES = ['Bar','Lieu jaune','Maquereau','Dorade grise','Dorade royale','Sar','Vieille','Mulet','Congre','Seiche','Calamar','Tacaud','Grondin','Chinchard','Raie','Turbot','Sole','Barbue'];
-$('#especes').innerHTML = ESPECES.map(e => `<option value="${e}">`).join('');
+/* Espèces principales = boutons + couleur sur la carte. Pour en ajouter une : ['Nom', '#couleur'] */
+const ESPECES_PRINC = [['Bar', '#2e86de'], ['Lieu jaune', '#d9a400'], ['Sar', '#8e44ad'], ['Pagre', '#e74c3c']];
+const COUL_AUTRE = '#f28c28', COUL_BRED = '#7f8c8d';
+const AUTRES = ['Maquereau','Dorade grise','Dorade royale','Vieille','Mulet','Congre','Seiche','Calamar','Tacaud','Grondin','Chinchard','Raie','Turbot','Sole','Barbue'];
+$('#especes').innerHTML = AUTRES.map(e => `<option value="${e}">`).join('');
+const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
+const estPrincipale = e => ESPECES_PRINC.some(([n]) => norm(n) === norm(e));
+const couleur = e => (ESPECES_PRINC.find(([n]) => norm(n) === norm(e)) || [0, COUL_AUTRE])[1];
 
 /* ================= Stockage (IndexedDB, sur le téléphone) ================= */
 let dbp;
@@ -137,45 +152,96 @@ async function getMeteo(lat, lng, date) {
   }
   return null;
 }
-const MF = [['temp','Température (°C)'],['vent','Vent (km/h)'],['dir','Direction du vent'],['rafales','Rafales (km/h)'],['pression','Pression (hPa)'],['nuages','Nuages (%)'],['pluie','Pluie (mm)']];
+// Houle (Open-Meteo Marine)
+async function getHoule(lat, lng, date) {
+  const t = new Date(new Date(date).getTime() + 30 * 60000);
+  const jour = ymd(t), cle = `${jour}T${pad(t.getHours())}:00`;
+  const q = `latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&start_date=${jour}&end_date=${jour}&hourly=wave_height,wave_period,wave_direction&timezone=${encodeURIComponent(FUSEAU)}&cell_selection=sea`;
+  try {
+    const r = await fetch(`https://marine-api.open-meteo.com/v1/marine?${q}`); if (!r.ok) return null;
+    const h = (await r.json()).hourly; const i = h ? h.time.indexOf(cle) : -1;
+    if (i < 0 || h.wave_height[i] == null) return null;
+    return { houle: h.wave_height[i], periode: h.wave_period[i], dirHoule: cardinal(h.wave_direction[i]) };
+  } catch (e) { return null; }
+}
+const MF = [['vent','Vent (km/h)'],['dir','Direction du vent'],['rafales','Rafales (km/h)'],['nuages','Nuages (%)'],
+            ['houle','Houle (m)'],['periode','Période houle (s)'],['dirHoule','Direction houle'],['pression','Pression (hPa)'],
+            ['temp','Température (°C)'],['pluie','Pluie (mm)']];
+const estTexte = k => k.startsWith('dir');
 const meteoHTML = m => `<h3>Météo <span class="petit" id="meteoEtat"></span></h3><div class="grille">${
-  MF.map(([k, l]) => `<div><label>${l}</label><input name="m_${k}" value="${esc(m?.[k] ?? '')}" ${k === 'dir' ? 'placeholder="ex : NE"' : 'inputmode="decimal"'}></div>`).join('')}</div>`;
+  MF.map(([k, l]) => `<div><label>${l}</label><input name="m_${k}" value="${esc(m?.[k] ?? '')}" ${estTexte(k) ? 'placeholder="ex : NE"' : 'inputmode="decimal"'}></div>`).join('')}</div>`;
 function lireMeteo(f) {
   const m = {};
-  MF.forEach(([k]) => { const v = val(f, 'm_' + k); m[k] = v === '' ? null : (k === 'dir' ? v.toUpperCase() : num(v)); });
+  MF.forEach(([k]) => { const v = val(f, 'm_' + k); m[k] = v === '' ? null : (estTexte(k) ? v.toUpperCase() : num(v)); });
   return m;
 }
-function meteoAuto(f, lat, lng, date) {
+function meteoAuto(f, lat, lng, date, vider = false) {
   const et = $('#meteoEtat'); et.textContent = '(chargement…)';
-  getMeteo(lat, lng, date).then(m => {
-    if (!document.body.contains(f)) return;
-    et.textContent = m ? '(récupérée automatiquement, modifiable)' : '(indisponible : saisis-la à la main)';
-    if (m) MF.forEach(([k]) => { const el = f.elements['m_' + k]; if (el.value === '') el.value = m[k] ?? ''; });
+  if (vider) MF.forEach(([k]) => f.elements['m_' + k].value = '');
+  const demande = (f._demande = (f._demande || 0) + 1);
+  Promise.all([getMeteo(lat, lng, date), getHoule(lat, lng, date)]).then(([m, h]) => {
+    if (!document.body.contains(f) || demande !== f._demande) return;
+    const tout = Object.assign({}, m || {}, h || {});
+    et.textContent = m ? (h ? '(récupérée automatiquement, modifiable)' : '(houle indisponible : à saisir)') : '(indisponible : saisis-la à la main)';
+    MF.forEach(([k]) => { const el = f.elements['m_' + k]; if (el.value === '' && tout[k] != null) el.value = tout[k]; });
   });
+}
+
+/* ================= Marée (calcul local, voir maree.js) ================= */
+const fmtHeure = d => new Date(d).toLocaleTimeString('fr-FR', {hour: '2-digit', minute: '2-digit'});
+function fmtDtPM(x) { const a = Math.abs(x), h = Math.floor(a), m = Math.round((a - h) * 60); return `PM${x < 0 ? '−' : '+'}${h}h${pad(m === 60 ? 0 : m)}`; }
+function mareeTexte(date) {
+  try { const m = Maree.situation(date); return `🌊 Coef ${m.coef} · marée ${m.sens} · ${fmtDtPM(m.dtPM)} (PM Brest ${fmtHeure(m.pm)})`; }
+  catch (e) { return ''; }
 }
 
 /* ================= Carte ================= */
 const map = L.map('map', {zoomControl: false}).setView([47.8, -3.5], 7);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}).addTo(map);
+const fonds = {
+  'Plan': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}),
+  'Satellite': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {maxZoom: 19, attribution: 'Imagerie © Esri'}),
+};
+const calques = {
+  'Profondeurs (EMODnet)': L.tileLayer.wms('https://ows.emodnet-bathymetry.eu/wms', {layers: 'emodnet:mean_multicolour', format: 'image/png', transparent: true, opacity: 0.55, attribution: 'EMODnet Bathymetry'}),
+  'Balisage (OpenSeaMap)': L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', {maxZoom: 18, attribution: '© OpenSeaMap'}),
+};
+let fondChoisi = 'Plan';
+try { fondChoisi = localStorage.getItem('fond') || 'Plan'; } catch (e) {}
+(fonds[fondChoisi] || fonds['Plan']).addTo(map);
+L.control.layers(fonds, calques, {position: 'topright'}).addTo(map);
+map.on('baselayerchange', e => { try { localStorage.setItem('fond', e.name); } catch (err) {} });
+
+const legende = L.control({position: 'topleft'});
+legende.onAdd = () => {
+  const d = L.DomUtil.create('div', 'legende');
+  d.innerHTML = [...ESPECES_PRINC, ['Autre', COUL_AUTRE], ['Bredouille', COUL_BRED]].map(([n, c]) => `<div><i style="background:${c}"></i>${n}</div>`).join('');
+  return d;
+};
+legende.addTo(map);
 const couche = L.layerGroup().addTo(map);
 function rendre() {
   couche.clearLayers();
   for (const s of sorties) {
     if (!s.prises.length)
-      L.circleMarker([s.lat, s.lng], {radius: 8, color: '#fff', weight: 2, fillColor: '#7f8c8d', fillOpacity: 1, bubblingMouseEvents: false})
+      L.circleMarker([s.lat, s.lng], {radius: 8, color: '#fff', weight: 2, fillColor: COUL_BRED, fillOpacity: 1, bubblingMouseEvents: false})
         .on('click', () => formSortie(s, false)).addTo(couche);
     for (const p of s.prises)
-      L.circleMarker([p.lat ?? s.lat, p.lng ?? s.lng], {radius: 9, color: '#fff', weight: 2, fillColor: '#f28c28', fillOpacity: 1, bubblingMouseEvents: false})
+      L.circleMarker([p.lat ?? s.lat, p.lng ?? s.lng], {radius: 9, color: '#fff', weight: 2, fillColor: couleur(p.espece), fillOpacity: 1, bubblingMouseEvents: false})
         .on('click', () => formPrise(s, p, false)).addTo(couche);
   }
 }
 
 /* ================= Fenêtres ================= */
+let surFermeture = null; // utilisé par l'import de plusieurs photos
 function ouvrir(html) {
+  surFermeture = null;
   const sh = $('#sheet'); sh.innerHTML = html; sh.style.display = 'block'; $('#voile').style.display = 'block'; sh.scrollTop = 0;
   const a = $('#annuler'); if (a) a.onclick = fermer;
 }
-function fermer() { $('#sheet').style.display = 'none'; $('#voile').style.display = 'none'; }
+function fermer() {
+  $('#sheet').style.display = 'none'; $('#voile').style.display = 'none';
+  const f = surFermeture; surFermeture = null; if (f) f();
+}
 $('#voile').onclick = fermer;
 
 function choisirSurCarte(msg) {
@@ -203,8 +269,19 @@ function reduire(file, max = 1600) {
   });
 }
 
-async function ajouterPrise(file, cible) {
-  toast('Lecture de la photo…');
+async function importerPhotos(files, cible) {
+  const n = files.length;
+  for (let i = 0; i < n; i++) {
+    const rang = n > 1 ? ` (photo ${i + 1}/${n})` : '';
+    toast('Lecture de la photo…' + rang);
+    const r = await preparerPrise(files[i], cible, rang);
+    if (!r) continue;
+    const fin = await new Promise(ok => formPrise(r.s, r.p, true, ok, rang));
+    if (fin === 'stop') break;
+  }
+}
+
+async function preparerPrise(file, cible, rang) {
   let gps = null, meta = null;
   try { gps = await exifr.gps(file); } catch (e) {}
   try { meta = await exifr.parse(file, ['DateTimeOriginal', 'CreateDate']); } catch (e) {}
@@ -216,32 +293,38 @@ async function ajouterPrise(file, cible) {
   if (lat == null || lng == null) {
     if (cible) { lat = cible.lat; lng = cible.lng; src = 'sortie'; }
     else {
-      const ll = await choisirSurCarte("Pas de GPS dans la photo : touche la carte à l'endroit de la prise.");
-      if (!ll) return;
+      const ll = await choisirSurCarte("Pas de GPS dans la photo" + rang + " : touche la carte à l'endroit de la prise.");
+      if (!ll) return null;
       lat = ll.lat; lng = ll.lng; src = 'manuel';
     }
     toast("Astuce iPhone : dans le sélecteur de photos, touche « Options » et active « Position ».", 6000);
   }
   let photo;
-  try { photo = await reduire(file); } catch (e) { toast("Impossible de lire cette image."); return; }
+  try { photo = await reduire(file); } catch (e) { toast("Impossible de lire cette image" + rang + "."); return null; }
 
   let s = cible || sorties.find(x => ymd(new Date(x.debut)) === ymd(heure) && distKm(x.lat, x.lng, lat, lng) < 5);
   if (!s) s = {id: uid(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
   const p = {id: uid(), heure: heure.toISOString(), lat, lng, gpsSource: src, espece: '', taille: null, poids: null,
              leurre: s.leurres || '', relache: false, notes: '', meteo: null, _photo: photo};
   map.setView([lat, lng], Math.max(map.getZoom(), 13));
-  await formPrise(s, p, true);
-  if (!dateExif) toast("Pas de date dans la photo : vérifie l'heure de la prise.", 5000);
+  if (!dateExif) setTimeout(() => toast("Pas de date dans la photo : vérifie l'heure de la prise.", 5000), 300);
+  return {s, p};
 }
 
 const SOURCES = {exif: 'GPS de la photo', manuel: 'placée à la main', sortie: 'position de la sortie'};
-async function formPrise(s, p, nouveau) {
+async function formPrise(s, p, nouveau, fini, rang = '') {
   const photo = p._photo || (p.photo ? await get('photos', p.photo) : null);
-  ouvrir(`<h2>${nouveau ? 'Nouvelle prise' : esc(p.espece || 'Prise')}</h2>
+  const autre = p.espece && !estPrincipale(p.espece);
+  ouvrir(`<h2>${nouveau ? 'Nouvelle prise' + esc(rang) : esc(p.espece || 'Prise')}</h2>
     ${photo ? `<img class="photo" src="${photo}">` : ''}
-    <p class="petit">${fmt(p.heure)} · ${SOURCES[p.gpsSource] || ''} · ${lune(new Date(p.heure))}</p>
+    <p class="petit">${fmt(p.heure)} · ${SOURCES[p.gpsSource] || ''} · ${lune(new Date(p.heure))}<br>${mareeTexte(p.heure)}</p>
     <form id="f">
-      <label>Espèce</label><input name="espece" list="especes" value="${esc(p.espece)}" placeholder="Bar, lieu jaune…">
+      <label>Espèce</label>
+      <div class="chips">
+        ${ESPECES_PRINC.map(([n, c]) => `<button type="button" class="chip${norm(n) === norm(p.espece) ? ' on' : ''}" data-esp="${n}" style="--c:${c}">${n}</button>`).join('')}
+        <button type="button" class="chip${autre ? ' on' : ''}" data-esp="" style="--c:${COUL_AUTRE}">Autre</button>
+      </div>
+      <input name="espece" list="especes" value="${esc(p.espece)}" placeholder="Nom de l'espèce" style="${autre ? '' : 'display:none'}">
       <div class="grille">
         <div><label>Taille (cm)</label><input name="taille" inputmode="decimal" value="${esc(p.taille ?? '')}"></div>
         <div><label>Poids (kg)</label><input name="poids" inputmode="decimal" value="${esc(p.poids ?? '')}"></div>
@@ -251,12 +334,21 @@ async function formPrise(s, p, nouveau) {
       <label class="check"><input type="checkbox" name="relache" ${p.relache ? 'checked' : ''}> Remis à l'eau</label>
       <label>Notes</label><textarea name="notes" rows="2">${esc(p.notes)}</textarea>
       ${meteoHTML(p.meteo)}
-      <div class="ligne"><button type="button" class="sec" id="annuler">${nouveau ? 'Annuler' : 'Fermer'}</button><button type="submit">Enregistrer</button></div>
+      <div class="ligne"><button type="button" class="sec" id="annuler">${rang ? 'Passer' : nouveau ? 'Annuler' : 'Fermer'}</button><button type="submit">Enregistrer</button></div>
+      ${rang ? '<div class="ligne"><button type="button" class="sec" id="stop">Arrêter l\'import</button></div>' : ''}
       ${nouveau ? '' : '<div class="ligne"><button type="button" class="sec" id="deplacer">Déplacer</button><button type="button" class="danger" id="suppr">Supprimer</button></div>'}
     </form>
-    <p class="petit">Sortie : <a href="#" id="voirSortie">${fmtJour(s.debut)}${s.lieu ? ' – ' + esc(s.lieu) : ''}</a></p>`);
+    ${fini ? '' : `<p class="petit">Sortie : <a href="#" id="voirSortie">${fmtJour(s.debut)}${s.lieu ? ' – ' + esc(s.lieu) : ''}</a></p>`}`);
   const f = $('#f');
-  if (!p.meteo) meteoAuto(f, p.lat, p.lng, p.heure);
+  if (fini) surFermeture = () => fini('annule');
+  if (rang) $('#stop').onclick = () => { surFermeture = null; fermer(); fini('stop'); };
+  const champEsp = f.elements.espece;
+  f.querySelectorAll('.chip').forEach(b => b.onclick = () => {
+    f.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === b));
+    if (b.dataset.esp) { champEsp.value = b.dataset.esp; champEsp.style.display = 'none'; }
+    else { if (estPrincipale(champEsp.value)) champEsp.value = ''; champEsp.style.display = ''; champEsp.focus(); }
+  });
+  if (!p.meteo || p.meteo.houle == null) meteoAuto(f, p.lat, p.lng, p.heure);
 
   f.onsubmit = async e => {
     e.preventDefault();
@@ -267,7 +359,8 @@ async function formPrise(s, p, nouveau) {
     if (p._photo) { p.photo = p.id; await put('photos', p._photo, p.id); delete p._photo; }
     if (!s.prises.includes(p)) s.prises.push(p);
     if (new Date(p.heure) < new Date(s.debut)) s.debut = p.heure;
-    await sauverSortie(s); fermer(); toast('Prise enregistrée 🎣');
+    await sauverSortie(s); surFermeture = null; fermer(); toast('Prise enregistrée 🎣');
+    if (fini) fini('ok');
   };
   if (!nouveau) {
     $('#suppr').onclick = async () => {
@@ -282,7 +375,7 @@ async function formPrise(s, p, nouveau) {
       formPrise(s, p, false);
     };
   }
-  $('#voirSortie').onclick = e => { e.preventDefault(); if (sorties.includes(s)) formSortie(s, false); else toast("Enregistre d'abord la prise."); };
+  if (!fini) $('#voirSortie').onclick = e => { e.preventDefault(); if (sorties.includes(s)) formSortie(s, false); else toast("Enregistre d'abord la prise."); };
 }
 
 /* ================= Sorties ================= */
@@ -310,6 +403,7 @@ function nouvelleSortie() {
 
 function formSortie(s, nouveau) {
   ouvrir(`<h2>${nouveau ? 'Nouvelle sortie' : 'Sortie du ' + fmtJour(s.debut)}</h2>
+    <p class="petit">Au départ : ${mareeTexte(s.debut)}</p>
     <form id="f">
       <label>Lieu</label><input name="lieu" value="${esc(s.lieu)}" placeholder="nom du spot">
       <div class="grille">
@@ -327,7 +421,7 @@ function formSortie(s, nouveau) {
       ${nouveau ? '' : '<div class="ligne"><button type="button" class="danger" id="suppr">Supprimer la sortie</button></div>'}
     </form>`);
   const f = $('#f');
-  if (!s.meteo) meteoAuto(f, s.lat, s.lng, s.debut);
+  if (!s.meteo || s.meteo.houle == null) meteoAuto(f, s.lat, s.lng, s.debut);
   const lire = () => {
     s.lieu = val(f, 'lieu'); s.debut = fromInput(val(f, 'debut')) || s.debut; s.fin = fromInput(val(f, 'fin'));
     s.leurres = val(f, 'leurres'); s.notes = val(f, 'notes'); s.meteo = lireMeteo(f);
@@ -395,11 +489,147 @@ $('#fichierJson').onchange = async e => {
   } catch (err) { toast("Ce fichier n'est pas un export du carnet."); }
 };
 
+/* ================= Je pars pêcher : recherche des sorties les plus ressemblantes ================= */
+// Zones : centre + rayon (km). Pour en ajouter une : {nom, lat, lng, r}
+const ZONES = [
+  {nom: 'Rade de Brest', lat: 48.335, lng: -4.43, r: 10},
+  {nom: 'Ouessant', lat: 48.46, lng: -5.08, r: 10},
+  {nom: 'Large de Brest (Iroise)', lat: 48.30, lng: -4.75, r: 18},
+  {nom: 'Quiberon', lat: 47.50, lng: -3.13, r: 10},
+  {nom: 'Houat', lat: 47.39, lng: -2.96, r: 6},
+  {nom: 'Hoëdic', lat: 47.34, lng: -2.87, r: 6},
+  {nom: 'Belle-Île', lat: 47.33, lng: -3.18, r: 14},
+  {nom: 'Toutes les zones', lat: null, lng: null, r: null},
+];
+// Importance de chaque critère (0 à 3) — réglable dans l'onglet
+const POIDS = [['maree', 'Marée (coefficient + moment)', 3], ['vent', 'Vent (force + direction)', 2.5], ['houle', 'Houle', 1.5],
+               ['nuages', 'Couverture nuageuse', 1], ['pression', 'Pression', 0.3], ['saison', 'Saison', 0.5]];
+function lirePoids() {
+  let p = {}; try { p = JSON.parse(localStorage.getItem('poids') || '{}'); } catch (e) {}
+  return Object.fromEntries(POIDS.map(([k, , d]) => [k, p[k] ?? d]));
+}
+const CARD = {N:0,NNE:22.5,NE:45,ENE:67.5,E:90,ESE:112.5,SE:135,SSE:157.5,S:180,SSO:202.5,SO:225,OSO:247.5,O:270,ONO:292.5,NO:315,NNO:337.5};
+function degDe(v) {
+  if (v == null || v === '') return null; if (typeof v === 'number') return v;
+  const t = String(v).toUpperCase().replace(/W/g, 'O').trim(); if (t in CARD) return CARD[t];
+  const n = Number(t); return isNaN(n) ? null : n;
+}
+// Distance angulaire « en corde » pour les grandeurs cycliques (direction, moment de marée, saison)
+const corde = (a, b, periode) => 2 * Math.abs(Math.sin(Math.PI * (a - b) / periode));
+const cacheMaree = new Map();
+function conditions(date, m) {
+  const cle = new Date(date).getTime();
+  if (!cacheMaree.has(cle)) cacheMaree.set(cle, Maree.situation(date));
+  const mar = cacheMaree.get(cle), d = new Date(date);
+  return {coef: mar.coef, dtPM: mar.dtPM, vent: m?.vent ?? null, dir: degDe(m?.dir), houle: m?.houle ?? null,
+          periode: m?.periode ?? null, nuages: m?.nuages ?? null, pression: m?.pression ?? null,
+          jour: (d - new Date(d.getFullYear(), 0, 1)) / 864e5};
+}
+// Distance entre deux situations : d = √( Σ wᵢ (Δᵢ / échelleᵢ)² / Σ wᵢ ), seulement sur les critères connus des deux côtés
+function distance(a, b, w) {
+  let num = 0, den = 0;
+  const ajoute = (wi, terme) => { if (terme == null || isNaN(terme) || !wi) return; const t = Math.min(Math.abs(terme), 3); num += wi * t * t; den += wi; }; // un critère ne peut pas peser plus de 3 « écarts typiques »
+  const ok = (...v) => v.every(x => x != null);
+  ajoute(w.maree, ok(a.coef, b.coef) ? (a.coef - b.coef) / 15 : null);                         // 15 points de coef
+  ajoute(w.maree, corde(a.dtPM, b.dtPM, 12.42) / corde(1.5, 0, 12.42));                        // 1 h 30 d'écart de marée
+  ajoute(w.vent, ok(a.vent, b.vent) ? (a.vent - b.vent) / 10 : null);                           // 10 km/h
+  if (ok(a.dir, b.dir, a.vent, b.vent))                                                         // 45°, compte moins par vent faible
+    ajoute(w.vent * Math.min(1, (a.vent + b.vent) / 30), corde(a.dir, b.dir, 360) / corde(45, 0, 360));
+  ajoute(w.houle, ok(a.houle, b.houle) ? (a.houle - b.houle) / 0.5 : null);                     // 0,5 m
+  ajoute(w.houle / 2, ok(a.periode, b.periode) ? (a.periode - b.periode) / 3 : null);           // 3 s
+  ajoute(w.nuages, ok(a.nuages, b.nuages) ? (a.nuages - b.nuages) / 30 : null);                 // 30 %
+  ajoute(w.pression, ok(a.pression, b.pression) ? (a.pression - b.pression) / 8 : null);        // 8 hPa
+  ajoute(w.saison, corde(a.jour, b.jour, 365.25) / corde(45, 0, 365.25));                        // 1 mois et demi
+  return den ? Math.sqrt(num / den) : Infinity;
+}
+const dansZone = (s, z) => z.lat == null || distKm(z.lat, z.lng, s.lat, s.lng) <= z.r || s.prises.some(p => distKm(z.lat, z.lng, p.lat, p.lng) <= z.r);
+const coucheRecherche = L.layerGroup().addTo(map);
+
+function jePars() {
+  coucheRecherche.clearLayers();
+  let zNom = ZONES[0].nom; try { zNom = localStorage.getItem('zone') || zNom; } catch (e) {}
+  const w = lirePoids();
+  const depart = new Date(Math.ceil(Date.now() / 36e5) * 36e5);
+  ouvrir(`<h2>🧭 Je pars pêcher</h2>
+    <form id="f">
+      <label>Zone</label><select name="zone">${ZONES.map(z => `<option ${z.nom === zNom ? 'selected' : ''}>${z.nom}</option>`).join('')}</select>
+      <label>Date et heure de départ</label><input type="datetime-local" name="quand" value="${toInput(depart)}">
+      <p class="petit" id="infoMaree"></p>
+      ${meteoHTML(null)}
+      <h3>Importance de chaque critère</h3>
+      ${POIDS.map(([k, l]) => `<label>${l} : <b id="v_${k}">${w[k]}</b></label><input type="range" name="w_${k}" min="0" max="3" step="0.1" value="${w[k]}" style="padding:0">`).join('')}
+      <div class="ligne"><button type="button" class="sec" id="annuler">Fermer</button><button type="submit">Chercher</button></div>
+    </form>
+    <div id="resultats"></div>`);
+  const f = $('#f');
+  const zone = () => ZONES.find(z => z.nom === f.elements.zone.value);
+  const quand = () => new Date(val(f, 'quand') || depart);
+  const centre = () => { const z = zone(); return z.lat != null ? [z.lat, z.lng] : [map.getCenter().lat, map.getCenter().lng]; };
+  const majMaree = () => {
+    try {
+      const d = quand(), m = Maree.situation(d);
+      const j0 = new Date(d); j0.setHours(0, 0, 0, 0);
+      const ex = Maree.extremums(j0.getTime(), j0.getTime() + 864e5);
+      $('#infoMaree').innerHTML = `${mareeTexte(d)}<br>Brest ce jour-là : ${ex.map(e => `${e.type} ${fmtHeure(e.t)}`).join(' · ')}`;
+    } catch (e) { $('#infoMaree').textContent = ''; }
+  };
+  const charger = () => { majMaree(); const [la, lo] = centre(); meteoAuto(f, la, lo, quand(), true); };
+  charger();
+  f.elements.zone.onchange = () => { try { localStorage.setItem('zone', f.elements.zone.value); } catch (e) {} charger(); };
+  f.elements.quand.onchange = charger;
+  POIDS.forEach(([k]) => f.elements['w_' + k].oninput = e => { $('#v_' + k).textContent = e.target.value; });
+
+  f.onsubmit = e => {
+    e.preventDefault();
+    const poids = Object.fromEntries(POIDS.map(([k]) => [k, Number(f.elements['w_' + k].value)]));
+    try { localStorage.setItem('poids', JSON.stringify(poids)); } catch (err) {}
+    const z = zone(), cible = conditions(quand(), lireMeteo(f));
+    const candidats = sorties.filter(s => dansZone(s, z))
+      .map(s => ({s, d: distance(cible, conditions(s.debut, s.meteo), poids)}))
+      .sort((a, b) => a.d - b.d);
+    afficherResultats(candidats, z);
+  };
+}
+
+function afficherResultats(candidats, z) {
+  const zoneRes = $('#resultats');
+  coucheRecherche.clearLayers();
+  if (z.lat != null) L.circle([z.lat, z.lng], {radius: z.r * 1000, color: '#0b3d5c', weight: 2, dashArray: '6 6', fill: false, interactive: false}).addTo(coucheRecherche);
+  if (!candidats.length) { zoneRes.innerHTML = `<h3>Résultats</h3><p class="petit">Aucune sortie enregistrée dans cette zone pour l'instant.</p>`; return; }
+  const top = candidats.slice(0, 5);
+  const prises = top.flatMap(c => c.s.prises);
+  const avecPrise = top.filter(c => c.s.prises.length).length;
+  const parEsp = {}; prises.forEach(p => { const e = p.espece || '?'; parEsp[e] = (parEsp[e] || 0) + 1; });
+  const plusBeau = prises.filter(p => p.taille).sort((a, b) => b.taille - a.taille)[0];
+  const pts = [];
+  top.forEach(c => c.s.prises.forEach(p => {
+    L.circleMarker([p.lat, p.lng], {radius: 15, color: '#0b3d5c', weight: 3, fill: false, interactive: false}).addTo(coucheRecherche);
+    pts.push([p.lat, p.lng]);
+  }));
+  zoneRes.innerHTML = `<h3>Tes ${top.length} sortie(s) les plus ressemblantes</h3>
+    <p><b>${avecPrise}/${top.length}</b> avec au moins une prise · <b>${prises.length}</b> poisson(s)${
+      Object.keys(parEsp).length ? ' : ' + Object.entries(parEsp).map(([e, n]) => `${esc(e)} ×${n}`).join(', ') : ''}${
+      plusBeau ? `<br>Plus beau : ${esc(plusBeau.espece)} ${esc(plusBeau.taille)} cm` : ''}</p>
+    ${candidats.length < 10 ? `<p class="petit">⚠️ Seulement ${candidats.length} sortie(s) dans cette zone : c'est une indication, pas encore une statistique.</p>` : ''}
+    ${top.map(c => {
+      const m = c.s.meteo || {}, mar = cacheMaree.get(new Date(c.s.debut).getTime());
+      const pct = isFinite(c.d) ? Math.round(100 / (1 + c.d * c.d)) : 0;
+      return `<div class="item" data-s="${c.s.id}"><b>${fmtJour(c.s.debut)}</b> · ressemblance ${pct} %<br>
+        <span class="petit">Coef ${mar.coef}, ${fmtDtPM(mar.dtPM)} · vent ${esc(m.dir || '?')} ${m.vent ?? '?'} km/h · houle ${m.houle ?? '?'} m · nuages ${m.nuages ?? '?'} %</span><br>
+        ${c.s.prises.length ? c.s.prises.map(p => `<span style="color:${couleur(p.espece)}">●</span> ${esc(p.espece || '?')}${p.taille ? ' ' + esc(p.taille) + ' cm' : ''} (${fmtDtPM(Maree.situation(p.heure).dtPM)})`).join(', ') : '<span class="petit">Bredouille</span>'}</div>`;
+    }).join('')}
+    ${pts.length ? '<div class="ligne"><button type="button" id="voirCarte">Voir les spots sur la carte</button></div>' : ''}`;
+  zoneRes.querySelectorAll('[data-s]').forEach(el => el.onclick = () => { const s = sorties.find(x => x.id === el.dataset.s); map.setView([s.lat, s.lng], 14); formSortie(s, false); });
+  if (pts.length) $('#voirCarte').onclick = () => { fermer(); map.fitBounds(L.latLngBounds(pts).pad(0.4), {maxZoom: 15}); };
+  zoneRes.scrollIntoView({behavior: 'smooth'});
+}
+
 /* ================= Démarrage ================= */
 $('#bPrise').onclick = () => { cible = null; $('#fichier').value = ''; $('#fichier').click(); };
 $('#bSortie').onclick = nouvelleSortie;
 $('#bCarnet').onclick = carnet;
-$('#fichier').onchange = e => { const f = e.target.files[0]; const c = cible; cible = null; if (f) ajouterPrise(f, c); };
+$('#bPars').onclick = jePars;
+$('#fichier').onchange = e => { const fs = [...e.target.files]; const c = cible; cible = null; if (fs.length) importerPhotos(fs, c); };
 
 (async () => {
   try { navigator.storage?.persist?.(); } catch (e) {}
