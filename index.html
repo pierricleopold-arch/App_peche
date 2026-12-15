@@ -41,8 +41,9 @@ input,select,textarea{width:100%;font:inherit;font-size:16px;padding:9px;border:
 .petit{font-size:13px;color:#667}
 .check{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:15px;color:inherit}
 .check input{width:auto}
-#bandeau{position:fixed;top:calc(10px + env(safe-area-inset-top));left:10px;right:10px;z-index:1200;background:var(--bleu);color:#fff;padding:10px 12px;border-radius:12px;display:none;align-items:center;gap:10px;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+#bandeau{position:fixed;top:calc(10px + env(safe-area-inset-top));left:10px;right:10px;z-index:1200;background:#d35400;font-weight:600;font-size:16px;color:#fff;padding:10px 12px;border-radius:12px;display:none;align-items:center;gap:10px;box-shadow:0 2px 10px rgba(0,0,0,.25)}
 #bandeau span{flex:1}
+#bandeauImg{width:64px;height:64px;object-fit:cover;border-radius:8px;display:none;border:2px solid #fff}
 #bandeau button{background:#fff;color:var(--bleu);padding:8px 12px}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(80px + env(safe-area-inset-bottom));background:rgba(20,30,40,.92);color:#fff;padding:10px 14px;border-radius:12px;z-index:3000;max-width:90%;font-size:14px;display:none;text-align:center}
 a{color:var(--bleu)}
@@ -56,10 +57,10 @@ a{color:var(--bleu)}
 </head>
 <body>
 <div id="map"></div>
-<div id="bandeau"><span></span><button>Annuler</button></div>
+<div id="bandeau"><img id="bandeauImg" alt=""><span></span><button>Annuler</button></div>
 <div id="barre">
   <button id="bPrise">📷 Prise</button>
-  <button id="bSortie" class="sec">🎣 Sortie</button>
+  <button id="bBred" class="sec">❌ Bredouille</button>
   <button id="bPars" class="sec">🧭 Je pars</button>
   <button id="bCarnet" class="sec">📋 Carnet</button>
 </div>
@@ -71,6 +72,7 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
+const VERSION = '2.3';
 /* ================= Outils ================= */
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -244,10 +246,11 @@ function fermer() {
 }
 $('#voile').onclick = fermer;
 
-function choisirSurCarte(msg) {
+function choisirSurCarte(msg, apercu) {
   return new Promise(res => {
     fermer();
     const b = $('#bandeau'); b.querySelector('span').textContent = msg; b.style.display = 'flex';
+    const im = $('#bandeauImg'); if (apercu) { im.src = apercu; im.style.display = 'block'; } else { im.removeAttribute('src'); im.style.display = 'none'; }
     const fin = ll => { b.style.display = 'none'; map.off('click', clic); res(ll); };
     const clic = e => fin(e.latlng);
     map.on('click', clic);
@@ -270,18 +273,20 @@ function reduire(file, max = 1600) {
 }
 
 async function importerPhotos(files, cible) {
-  const n = files.length;
+  const n = files.length, memo = {pos: null};
   for (let i = 0; i < n; i++) {
     const rang = n > 1 ? ` (photo ${i + 1}/${n})` : '';
     toast('Lecture de la photo…' + rang);
-    const r = await preparerPrise(files[i], cible, rang);
+    let r = null;
+    try { r = await preparerPrise(files[i], cible, rang, memo); }
+    catch (e) { toast('Erreur sur la photo' + rang + ' : ' + (e && e.message || e), 8000); continue; }
     if (!r) continue;
     const fin = await new Promise(ok => formPrise(r.s, r.p, true, ok, rang));
     if (fin === 'stop') break;
   }
 }
 
-async function preparerPrise(file, cible, rang) {
+async function preparerPrise(file, cible, rang, memo = {}) {
   let gps = null, meta = null;
   try { gps = await exifr.gps(file); } catch (e) {}
   try { meta = await exifr.parse(file, ['DateTimeOriginal', 'CreateDate']); } catch (e) {}
@@ -289,18 +294,19 @@ async function preparerPrise(file, cible, rang) {
   const dateExif = heure instanceof Date && !isNaN(heure);
   if (!dateExif) heure = new Date(file.lastModified || Date.now());
 
+  let photo;
+  try { photo = await reduire(file); } catch (e) { toast("Impossible de lire cette image" + rang + "."); return null; }
+
   let lat = gps?.latitude, lng = gps?.longitude, src = 'exif';
   if (lat == null || lng == null) {
     if (cible) { lat = cible.lat; lng = cible.lng; src = 'sortie'; }
     else {
-      const ll = await choisirSurCarte("Pas de GPS dans la photo" + rang + " : touche la carte à l'endroit de la prise.");
+      const ll = await choisirSurCarte("📍 Pas de GPS" + rang + " : touche la carte à l'endroit de cette prise.", photo);
       if (!ll) return null;
       lat = ll.lat; lng = ll.lng; src = 'manuel';
     }
-    toast("Astuce iPhone : dans le sélecteur de photos, touche « Options » et active « Position ».", 6000);
+    if (!memo.astuce) { memo.astuce = true; setTimeout(() => toast("Astuce iPhone : dans le sélecteur de photos, touche « Options » et active « Position ».", 6000), 400); }
   }
-  let photo;
-  try { photo = await reduire(file); } catch (e) { toast("Impossible de lire cette image" + rang + "."); return null; }
 
   let s = cible || sorties.find(x => ymd(new Date(x.debut)) === ymd(heure) && distKm(x.lat, x.lng, lat, lng) < 5);
   if (!s) s = {id: uid(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
@@ -446,6 +452,40 @@ function formSortie(s, nouveau) {
   };
 }
 
+/* ================= Bredouille : un clic sur la carte, le reste est automatique ================= */
+async function bredouille() {
+  const ll = await choisirSurCarte("❌ Bredouille : touche la carte à l'endroit où tu as pêché.");
+  if (!ll) return;
+  map.setView(ll, Math.max(map.getZoom(), 12));
+  const marque = L.circleMarker(ll, {radius: 8, color: '#fff', weight: 2, fillColor: COUL_BRED, fillOpacity: 1, interactive: false}).addTo(map);
+  const defaut = new Date(Math.floor(Date.now() / 36e5) * 36e5 - 2 * 36e5); // il y a 2 h, arrondi à l'heure
+  ouvrir(`<h2>❌ Bredouille</h2>
+    <form id="f">
+      <label>Date et heure de la pêche</label><input type="datetime-local" name="quand" value="${toInput(defaut)}">
+      <p class="petit" id="infoMaree"></p>
+      <details><summary class="petit">Météo et houle (remplies automatiquement, modifiables)</summary>${meteoHTML(null)}</details>
+      <div class="ligne"><button type="button" class="sec" id="annuler">Annuler</button><button type="submit">Enregistrer</button></div>
+    </form>`);
+  const f = $('#f');
+  surFermeture = () => marque.remove();
+  const quand = () => new Date(val(f, 'quand') || defaut);
+  const maj = () => { $('#infoMaree').textContent = mareeTexte(quand()); meteoAuto(f, ll.lat, ll.lng, quand(), true); };
+  maj();
+  f.elements.quand.onchange = maj;
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const btn = f.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Enregistrement…';
+    let m = lireMeteo(f);
+    if (m.vent == null) { // la météo n'était pas encore arrivée : on l'attend
+      const [a, h] = await Promise.all([getMeteo(ll.lat, ll.lng, quand()), getHoule(ll.lat, ll.lng, quand())]);
+      m = Object.assign(m, a || {}, h || {});
+    }
+    const sortie = {id: uid(), debut: quand().toISOString(), fin: null, lat: ll.lat, lng: ll.lng, lieu: '', leurres: '', notes: '', meteo: m, prises: []};
+    await sauverSortie(sortie);
+    fermer(); toast('Bredouille enregistrée (ça compte aussi pour les statistiques)');
+  };
+}
+
 /* ================= Carnet + sauvegarde ================= */
 function carnet() {
   const tri = [...sorties].sort((a, b) => new Date(b.debut) - new Date(a.debut));
@@ -455,6 +495,7 @@ function carnet() {
     ${tri.map(s => `<div class="item" data-s="${s.id}"><b>${fmtJour(s.debut)}</b>${s.lieu ? ' – ' + esc(s.lieu) : ''}<br>
       <span class="petit">${s.prises.length ? s.prises.map(p => esc(p.espece || '?') + (p.taille ? ' ' + esc(p.taille) + ' cm' : '')).join(', ') : 'Bredouille'}${
       s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' km/h' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant.</p>'}
+    <p class="petit">Version ${VERSION}</p>
     <h3>Sauvegarde</h3>
     <p class="petit">Tes données restent uniquement sur ce téléphone. Exporte ton carnet de temps en temps (un fichier avec les photos) pour ne rien perdre.</p>
     <div class="ligne"><button class="sec" id="exp">Exporter</button><button class="sec" id="imp">Importer</button></div>
@@ -626,10 +667,18 @@ function afficherResultats(candidats, z) {
 
 /* ================= Démarrage ================= */
 $('#bPrise').onclick = () => { cible = null; $('#fichier').value = ''; $('#fichier').click(); };
-$('#bSortie').onclick = nouvelleSortie;
+$('#bBred').onclick = bredouille;
 $('#bCarnet').onclick = carnet;
 $('#bPars').onclick = jePars;
-$('#fichier').onchange = e => { const fs = [...e.target.files]; const c = cible; cible = null; if (fs.length) importerPhotos(fs, c); };
+$('#fichier').onchange = e => {
+  const fs = [...(e.target.files || [])]; const c = cible; cible = null;
+  if (!fs.length) return toast("Aucune photo reçue par l'appli.", 6000);
+  toast(`${fs.length} photo(s) reçue(s)…`);
+  importerPhotos(fs, c);
+};
+// Affiche toute erreur à l'écran (utile pour trouver un bug sur iPhone)
+window.addEventListener('error', e => toast('Erreur : ' + e.message, 10000));
+window.addEventListener('unhandledrejection', e => toast('Erreur : ' + (e.reason && e.reason.message || e.reason), 10000));
 
 (async () => {
   try { navigator.storage?.persist?.(); } catch (e) {}
