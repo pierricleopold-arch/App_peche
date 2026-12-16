@@ -60,8 +60,7 @@ a{color:var(--bleu)}
 <div id="map"></div>
 <div id="bandeau"><img id="bandeauImg" alt=""><span></span><div style="display:flex;flex-direction:column;gap:6px"><button id="bandeauIci">📍 Ici</button><button id="bandeauAnnuler">Annuler</button></div></div>
 <div id="barre">
-  <button id="bPrise">📷 Prise</button>
-  <button id="bBred" class="sec">❌ Bredouille</button>
+  <button id="bPrise">🎣 Prise</button>
   <button id="bPars" class="sec">🧭 Je pars</button>
   <button id="bCarnet" class="sec">📋 Carnet</button>
 </div>
@@ -74,7 +73,7 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '2.9';
+const VERSION = '3.1';
 const nb = p => Math.max(1, Math.min(10, Number(p && p.nombre) || 1));   // nombre de poissons d'une prise (1 à 10)
 const nbTxt = p => nb(p) > 1 ? ` ×${nb(p) === 10 ? '10+' : nb(p)}` : '';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
@@ -151,7 +150,7 @@ const VARS = 'temperature_2m,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pr
 async function getMeteo(lat, lng, date) {
   const t = new Date(new Date(date).getTime() + 30 * 60000); // arrondi à l'heure la plus proche
   const jour = ymd(t), cle = `${jour}T${pad(t.getHours())}:00`;
-  const q = `latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&start_date=${jour}&end_date=${jour}&hourly=${VARS}&timezone=${encodeURIComponent(FUSEAU)}&wind_speed_unit=kmh`;
+  const q = `latitude=${lat.toFixed(4)}&longitude=${lng.toFixed(4)}&start_date=${jour}&end_date=${jour}&hourly=${VARS}&timezone=${encodeURIComponent(FUSEAU)}&wind_speed_unit=kn`;
   const bases = ['https://historical-forecast-api.open-meteo.com/v1/forecast', 'https://api.open-meteo.com/v1/forecast', 'https://archive-api.open-meteo.com/v1/archive'];
   for (const base of bases) {
     try {
@@ -176,7 +175,7 @@ async function getHoule(lat, lng, date) {
     return { houle: h.wave_height[i], periode: h.wave_period[i], dirHoule: cardinal(h.wave_direction[i]) };
   } catch (e) { return null; }
 }
-const MF = [['vent','Vent (km/h)'],['dir','Direction du vent'],['rafales','Rafales (km/h)'],['nuages','Nuages (%)'],
+const MF = [['vent','Vent (nds)'],['dir','Direction du vent'],['rafales','Rafales (nds)'],['nuages','Nuages (%)'],
             ['houle','Houle (m)'],['periode','Période houle (s)'],['dirHoule','Direction houle'],['pression','Pression (hPa)'],
             ['temp','Température (°C)'],['pluie','Pluie (mm)']];
 const estTexte = k => k.startsWith('dir');
@@ -185,7 +184,19 @@ const meteoHTML = m => `<h3>Météo <span class="petit" id="meteoEtat"></span></
 function lireMeteo(f) {
   const m = {};
   MF.forEach(([k]) => { const v = val(f, 'm_' + k); m[k] = v === '' ? null : (estTexte(k) ? v.toUpperCase() : num(v)); });
+  m.unite = 'kn';
   return m;
+}
+// Anciennes données en km/h → nœuds (1 nd = 1,852 km/h)
+function versNoeuds(m) {
+  if (!m || m.unite === 'kn') return false;
+  for (const k of ['vent', 'rafales']) if (m[k] != null) m[k] = Math.round(m[k] / 1.852 * 10) / 10;
+  m.unite = 'kn'; return true;
+}
+function convertirSortie(s) {
+  let change = versNoeuds(s.meteo);
+  for (const p of s.prises || []) change = versNoeuds(p.meteo) || change;
+  return change;
 }
 function meteoAuto(f, lat, lng, date, vider = false) {
   const et = $('#meteoEtat'); et.textContent = '(chargement…)';
@@ -345,7 +356,23 @@ async function apprendreDePrise(p, dataUrl) {
     const exist = (await lesEmpreintes()).find(x => x.id === id);
     if (exist) { if (exist.espece !== p.espece) await ajouterEmpreinte({...exist, espece: ESPECES_IA.find(e => norm(e) === norm(p.espece))}); return; }
     await ajouterEmpreinte({id, espece: ESPECES_IA.find(e => norm(e) === norm(p.espece)), v: await empreinteDe(dataUrl), source: 'prise'});
-  } catch (e) { /* sans réseau ou sans modèle : on réessaiera plus tard */ }
+  } catch (e) { toast("🤖 L'IA n'a pas pu apprendre cette prise : " + (e.message || e), 8000); return false; }
+  return true;
+}
+// Rattrapage : apprend toutes les prises déjà enregistrées (avec photo et espèce reconnue) qui ne le sont pas encore
+let rattrapageEnCours = false;
+async function rattraperPrises() {
+  if (rattrapageEnCours) return;
+  const connues = new Set((await lesEmpreintes()).map(e => e.id));
+  const aFaire = sorties.flatMap(s => s.prises).filter(p => p.photo && ESPECES_IA.some(e => norm(e) === norm(p.espece)) && !connues.has('prise_' + p.id));
+  if (!aFaire.length) return;
+  rattrapageEnCours = true;
+  toast(`🤖 L'IA apprend ${aFaire.length} prise(s) déjà enregistrée(s)…`, 15000);
+  let ok = 0;
+  for (const p of aFaire) { const d = await get('photos', p.photo); if (d && await apprendreDePrise(p, d)) ok++; else if (d) break; }
+  rattrapageEnCours = false;
+  if (ok) toast(`✅ L'IA a appris ${ok} prise(s) de ton carnet`, 5000);
+  if ($('#iaCompte')) $('#iaCompte').innerHTML = await iaResume();
 }
 async function entrainer(espece, files) {
   toast('Chargement du modèle de reconnaissance (la première fois peut prendre un moment)…', 15000);
@@ -403,17 +430,19 @@ async function importerPhotos(files, cible) {
 async function preparerPrise(file, cible, rang, memo = {}) {
   let gps = null, meta = null;
   try { gps = await exifr.gps(file); } catch (e) {}
-  try { meta = await exifr.parse(file, ['DateTimeOriginal', 'CreateDate']); } catch (e) {}
-  let heure = meta?.DateTimeOriginal || meta?.CreateDate;
-  const dateExif = heure instanceof Date && !isNaN(heure);
-  if (!dateExif) heure = new Date(file.lastModified || Date.now());
+  try { meta = await exifr.parse(file, ['DateTimeOriginal', 'CreateDate', 'DateTimeDigitized']); } catch (e) {}
+  // Seule la date de prise de vue écrite DANS la photo (EXIF) est fiable.
+  // La date du fichier, elle, change quand la photo est copiée, transférée ou envoyée : on ne l'utilise jamais.
+  let heure = meta?.DateTimeOriginal || meta?.CreateDate || meta?.DateTimeDigitized;
+  const dateExif = heure instanceof Date && !isNaN(heure) && heure.getFullYear() >= 2000 && heure.getTime() < Date.now() + 864e5;
+  if (!dateExif) heure = new Date();
 
   let photo;
   try { photo = await reduire(file); } catch (e) { toast("Impossible de lire cette image" + rang + "."); return null; }
 
   let lat = gps?.latitude, lng = gps?.longitude, src = 'exif';
   // Photo qui vient d'être prise (moins de 15 min) : l'iPhone retire son GPS, on prend la position actuelle du téléphone
-  const recente = Math.abs(Date.now() - heure.getTime()) < 15 * 60000;
+  const recente = dateExif && Math.abs(Date.now() - heure.getTime()) < 15 * 60000;
   if ((lat == null || lng == null) && recente && navigator.geolocation) {
     toast('Photo prise à l\'instant : localisation du téléphone…');
     const pos = await localiser();
@@ -429,12 +458,11 @@ async function preparerPrise(file, cible, rang, memo = {}) {
     if (!memo.astuce) { memo.astuce = true; setTimeout(() => toast("Astuce iPhone : dans le sélecteur de photos, touche « Options » et active « Position ».", 6000), 400); }
   }
 
-  let s = cible || sorties.find(x => ymd(new Date(x.debut)) === ymd(heure) && distKm(x.lat, x.lng, lat, lng) < 5);
-  if (!s) s = {id: uid(), auteur: pecheur(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
+  let s = cible || (dateExif ? sorties.find(x => ymd(new Date(x.debut)) === ymd(heure) && distKm(x.lat, x.lng, lat, lng) < 5) : null);
+  if (!s) s = {id: uid(), auteur: pecheur(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: [], _dateInconnue: !dateExif};
   const p = {id: uid(), auteur: pecheur(), heure: heure.toISOString(), lat, lng, gpsSource: src, espece: '', taille: null, poids: null,
-             leurre: s.leurres || '', relache: false, notes: '', meteo: null, _photo: photo, _fichier: recente ? file : null};
+             leurre: s.leurres || '', relache: false, notes: '', meteo: null, _photo: photo, _fichier: recente ? file : null, _dateInconnue: !dateExif};
   map.setView([lat, lng], Math.max(map.getZoom(), 13));
-  if (!dateExif) setTimeout(() => toast("Pas de date dans la photo : vérifie l'heure de la prise.", 5000), 300);
   return {s, p};
 }
 
@@ -445,7 +473,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
   const autre = p.espece && !estPrincipale(p.espece);
   ouvrir(`<h2>${nouveau ? 'Nouvelle prise' + esc(rang) : esc(p.espece || 'Prise')}</h2>
     ${photo ? `<img class="photo" src="${photo}">` : ''}
-    <p class="petit">${fmt(p.heure)}${p.auteur ? ' · par ' + esc(p.auteur) : ''} · ${SOURCES[p.gpsSource] || ''} · ${lune(new Date(p.heure))}<br>${mareeTexte(p.heure)}</p>
+    <p class="petit">${p._dateInconnue ? '<b style="color:#d35400">Date inconnue</b>' : fmt(p.heure)}${p.auteur ? ' · par ' + esc(p.auteur) : ''} · ${SOURCES[p.gpsSource] || ''}<br><span id="mareeLigne">${p._dateInconnue ? '' : lune(new Date(p.heure)) + ' · ' + mareeTexte(p.heure)}</span></p>
     <form id="f">
       <label>Espèce</label>
       <div class="chips">
@@ -462,7 +490,8 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
         <div><label>Poids (kg)</label><input name="poids" inputmode="decimal" value="${esc(p.poids ?? '')}"></div>
       </div>
       <label>Leurre / appât / technique</label><input name="leurre" value="${esc(p.leurre)}">
-      <label>Heure de la prise</label><input type="datetime-local" name="heure" value="${toInput(p.heure)}">
+      ${p._dateInconnue ? `<p style="background:#fdebd0;border-radius:10px;padding:10px;margin:10px 0 0;font-size:14px">⚠️ <b>Cette photo ne contient pas sa date de prise de vue</b> (photo copiée, transférée d'un ancien téléphone ou reçue par message). La date affichée dans ta galerie est sans doute celle du transfert. <b>Indique la vraie date de la pêche</b> : la marée et la météo en dépendent.</p>` : ''}
+      <label>Date et heure de la prise</label><input type="datetime-local" name="heure" value="${p._dateInconnue ? '' : toInput(p.heure)}" ${p._dateInconnue ? 'required style="border:2px solid #d35400"' : ''}>
       <label class="check"><input type="checkbox" name="relache" ${p.relache ? 'checked' : ''}> Remis à l'eau</label>
       <label>Notes</label><textarea name="notes" rows="2">${esc(p.notes)}</textarea>
       ${meteoHTML(p.meteo)}
@@ -492,7 +521,14 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
     if (b.dataset.esp) { champEsp.value = b.dataset.esp; champEsp.style.display = 'none'; }
     else { if (estPrincipale(champEsp.value)) champEsp.value = ''; champEsp.style.display = ''; champEsp.focus(); }
   });
-  if (!p.meteo || p.meteo.houle == null) meteoAuto(f, p.lat, p.lng, p.heure);
+  if (p._dateInconnue) $('#meteoEtat').textContent = '(se remplira quand tu auras indiqué la date)';
+  else if (!p.meteo || p.meteo.houle == null) meteoAuto(f, p.lat, p.lng, p.heure);
+  f.elements.heure.onchange = () => {
+    const h = val(f, 'heure'); if (!h) return;
+    const d = new Date(h);
+    $('#mareeLigne').textContent = lune(d) + ' · ' + mareeTexte(d);
+    meteoAuto(f, p.lat, p.lng, d, true);
+  };
 
   f.onsubmit = async e => {
     e.preventDefault();
@@ -501,6 +537,14 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
     p.relache = f.elements.relache.checked; p.notes = val(f, 'notes'); p.nombre = Number(f.elements.nombre.value) || 1;
     p.meteo = lireMeteo(f); p.lune = lune(new Date(p.heure));
     if (p._photo) { p.photo = p.id; await put('photos', p._photo, p.id); delete p._photo; } delete p._fichier;
+    if (p._dateInconnue) { // la date vient d'être donnée : on range la prise dans la bonne sortie
+      delete p._dateInconnue;
+      if (s._dateInconnue && !sorties.includes(s)) {
+        const existante = sorties.find(x => ymd(new Date(x.debut)) === ymd(new Date(p.heure)) && distKm(x.lat, x.lng, p.lat, p.lng) < 5);
+        if (existante) s = existante; else s.debut = p.heure;
+      }
+    }
+    delete s._dateInconnue;
     if (!s.prises.includes(p)) s.prises.push(p);
     if (new Date(p.heure) < new Date(s.debut)) s.debut = p.heure;
     await sauverSortie(s); surFermeture = null; fermer(); toast('Prise enregistrée 🎣');
@@ -637,7 +681,7 @@ function carnet() {
     <p class="petit">${sorties.length} sortie(s) · ${nbP} prise(s) · ${nbB} bredouille(s)</p>
     ${tri.map(s => `<div class="item" data-s="${s.id}"><b>${fmtJour(s.debut)}</b>${s.lieu ? ' – ' + esc(s.lieu) : ''}${s.auteur ? ' <span class="petit">(' + esc(s.auteur) + ')</span>' : ''}<br>
       <span class="petit">${s.prises.length ? s.prises.map(p => esc(p.espece || '?') + nbTxt(p) + (p.taille ? ' ' + esc(p.taille) + ' cm' : '')).join(', ') : 'Bredouille'}${
-      s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' km/h' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant.</p>'}
+      s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' nds' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant.</p>'}
     <h3>🤖 Reconnaissance des poissons</h3>
     <p class="petit">Photos apprises par l'IA :<br><span id="iaCompte">…</span></p>
     <p class="petit">Sélectionne d'un coup plusieurs photos d'une même espèce (idéalement 20 à 30, variées : dans la main, sur le pont, à l'épuisette…). Seule une « empreinte » légère est gardée, pas la photo, et aucune prise n'est créée.</p>
@@ -655,6 +699,7 @@ function carnet() {
     const s = sorties.find(x => x.id === el.dataset.s); map.setView([s.lat, s.lng], 14); formSortie(s, false);
   });
   iaResume().then(h => { if ($('#iaCompte')) $('#iaCompte').innerHTML = h; });
+  rattraperPrises();
   document.querySelectorAll('[data-ia]').forEach(b => b.onclick = () => { iaCible = b.dataset.ia; $('#fichierIA').value = ''; $('#fichierIA').click(); });
   $('#exp').onclick = () => exporter(true);
   $('#expLeger').onclick = () => exporter(false);
@@ -685,6 +730,7 @@ $('#fichierJson').onchange = async e => {
     for (const e of (j.empreintes || [])) await ajouterEmpreinte(e);
     let nouv = 0, maj = 0;
     for (const s of j.sorties) {
+      convertirSortie(s);
       const local = sorties.find(x => x.id === s.id);
       if (local) { // fusion : on garde aussi les prises ajoutées ici depuis le dernier partage
         const ids = new Set(s.prises.map(p => p.id));
@@ -740,9 +786,9 @@ function distance(a, b, w) {
   const ok = (...v) => v.every(x => x != null);
   ajoute(w.maree, ok(a.coef, b.coef) ? (a.coef - b.coef) / 15 : null);                         // 15 points de coef
   ajoute(w.maree, corde(a.dtPM, b.dtPM, 12.42) / corde(1.5, 0, 12.42));                        // 1 h 30 d'écart de marée
-  ajoute(w.vent, ok(a.vent, b.vent) ? (a.vent - b.vent) / 10 : null);                           // 10 km/h
+  ajoute(w.vent, ok(a.vent, b.vent) ? (a.vent - b.vent) / 5 : null);                            // 5 nœuds
   if (ok(a.dir, b.dir, a.vent, b.vent))                                                         // 45°, compte moins par vent faible
-    ajoute(w.vent * Math.min(1, (a.vent + b.vent) / 30), corde(a.dir, b.dir, 360) / corde(45, 0, 360));
+    ajoute(w.vent * Math.min(1, (a.vent + b.vent) / 16), corde(a.dir, b.dir, 360) / corde(45, 0, 360));
   ajoute(w.houle, ok(a.houle, b.houle) ? (a.houle - b.houle) / 0.5 : null);                     // 0,5 m
   ajoute(w.houle / 2, ok(a.periode, b.periode) ? (a.periode - b.periode) / 3 : null);           // 3 s
   ajoute(w.nuages, ok(a.nuages, b.nuages) ? (a.nuages - b.nuages) / 30 : null);                 // 30 %
@@ -824,7 +870,7 @@ function afficherResultats(candidats, z) {
       const m = c.s.meteo || {}, mar = cacheMaree.get(new Date(c.s.debut).getTime());
       const pct = isFinite(c.d) ? Math.round(100 / (1 + c.d * c.d)) : 0;
       return `<div class="item" data-s="${c.s.id}"><b>${fmtJour(c.s.debut)}</b> · ressemblance ${pct} %<br>
-        <span class="petit">Coef ${mar.coef}, ${fmtDtPM(mar.dtPM)} · vent ${esc(m.dir || '?')} ${m.vent ?? '?'} km/h · houle ${m.houle ?? '?'} m · nuages ${m.nuages ?? '?'} %</span><br>
+        <span class="petit">Coef ${mar.coef}, ${fmtDtPM(mar.dtPM)} · vent ${esc(m.dir || '?')} ${m.vent ?? '?'} nds · houle ${m.houle ?? '?'} m · nuages ${m.nuages ?? '?'} %</span><br>
         ${c.s.prises.length ? c.s.prises.map(p => `<span style="color:${couleur(p.espece)}">●</span> ${esc(p.espece || '?')}${nbTxt(p)}${p.taille ? ' ' + esc(p.taille) + ' cm' : ''} (${fmtDtPM(Maree.situation(p.heure).dtPM)})`).join(', ') : '<span class="petit">Bredouille</span>'}</div>`;
     }).join('')}
     ${pts.length ? '<div class="ligne"><button type="button" id="voirCarte">Voir les spots sur la carte</button></div>' : ''}`;
@@ -834,8 +880,33 @@ function afficherResultats(candidats, z) {
 }
 
 /* ================= Démarrage ================= */
-$('#bPrise').onclick = () => { cible = null; $('#fichier').value = ''; $('#fichier').click(); };
-$('#bBred').onclick = bredouille;
+$('#bPrise').onclick = choixPrise;
+function choixPrise() {
+  ouvrir(`<h2>🎣 Nouvelle prise</h2>
+    <div class="ligne"><button id="cMaint">📍 Maintenant, ici (sans photo)</button></div>
+    <div class="ligne"><button class="sec" id="cPhoto">📷 Avec une photo</button></div>
+    <div class="ligne"><button class="sec" id="cCarte">🗺️ Placer sur la carte (sans photo)</button></div>
+    <div class="ligne"><button class="sec" id="annuler">Annuler</button></div>`);
+  $('#cPhoto').onclick = () => { cible = null; $('#fichier').value = ''; $('#fichier').click(); fermer(); };
+  $('#cMaint').onclick = async () => {
+    const b = $('#cMaint'); b.textContent = '📍 Localisation…'; b.disabled = true;
+    const pos = await localiser();
+    if (!pos) { b.textContent = '📍 Maintenant, ici (sans photo)'; b.disabled = false; return; }
+    priseSansPhoto(pos.lat, pos.lng, new Date(), 'telephone');
+  };
+  $('#cCarte').onclick = async () => {
+    const ll = await choisirSurCarte("Touche la carte à l'endroit de la prise.");
+    if (ll) priseSansPhoto(ll.lat, ll.lng, new Date(), 'manuel');
+  };
+}
+function priseSansPhoto(lat, lng, heure, src) {
+  let s = sorties.find(x => ymd(new Date(x.debut)) === ymd(heure) && distKm(x.lat, x.lng, lat, lng) < 5);
+  if (!s) s = {id: uid(), auteur: pecheur(), debut: heure.toISOString(), fin: null, lat, lng, lieu: '', leurres: '', notes: '', meteo: null, prises: []};
+  const p = {id: uid(), auteur: pecheur(), heure: heure.toISOString(), lat, lng, gpsSource: src, espece: '', taille: null, poids: null,
+             leurre: s.leurres || '', relache: false, notes: '', meteo: null};
+  map.setView([lat, lng], Math.max(map.getZoom(), 13));
+  formPrise(s, p, true);
+}
 $('#bCarnet').onclick = carnet;
 $('#bPars').onclick = jePars;
 let iaCible = null;
@@ -853,6 +924,7 @@ window.addEventListener('unhandledrejection', e => toast('Erreur : ' + (e.reason
 (async () => {
   try { navigator.storage?.persist?.(); } catch (e) {}
   sorties = await getAll('sorties');
+  for (const s of sorties) if (convertirSortie(s)) await put('sorties', s);
   rendre();
   const pts = sorties.flatMap(s => s.prises.length ? s.prises.map(p => [p.lat, p.lng]) : [[s.lat, s.lng]]);
   if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.3), {maxZoom: 14});
