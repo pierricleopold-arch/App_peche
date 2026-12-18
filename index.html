@@ -74,7 +74,7 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '3.3';
+const VERSION = '3.4';
 const nb = p => Math.max(1, Math.min(10, Number(p && p.nombre) || 1));   // nombre de poissons d'une prise (1 à 10)
 const nbTxt = p => nb(p) > 1 ? ` ×${nb(p) === 10 ? '10+' : nb(p)}` : '';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
@@ -228,9 +228,144 @@ const VIDE = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAIC
 const carteMarine = L.layerGroup([
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, opacity: 0.5, attribution: '© OpenStreetMap'}),
   L.tileLayer('carte/{z}/{x}/{y}.png', {minZoom: 9, maxNativeZoom: 12, maxZoom: 19, bounds: CARTE_BOUNDS, errorTileUrl: VIDE}),
-  L.tileLayer('carte/{z}/{x}/{y}.png', {minZoom: 13, maxNativeZoom: 15, maxZoom: 19, bounds: CARTE_BOUNDS, errorTileUrl: VIDE,
+  L.tileLayer('carte/{z}/{x}/{y}.png', {minZoom: 13, maxNativeZoom: 13, maxZoom: 20, bounds: CARTE_BOUNDS, errorTileUrl: VIDE,
     attribution: 'Profondeurs : Shom (MNT façade Atlantique, Litto3D) — ne pas utiliser pour la navigation'}),
 ]);
+
+/* ===== Carte marine vectorielle : à partir du zoom 14, l'appli reçoit les PROFONDEURS (une tous les ~3 m)
+   et dessine elle-même couleurs et lignes de sonde : elles restent nettes à n'importe quel zoom. ===== */
+const DEM_Z = 14, DEM_N = 512;
+const DEM_LUT = new Float32Array(256);
+const TERRE_D = -12;   // la terre est codée comme une « profondeur » de -12 m : la côte s'interpole proprement entre terre et estran
+for (let v = 0; v < 256; v++) DEM_LUT[v] = v === 0 ? TERRE_D : (v <= 200 ? v / 4 - 10 : 40 + (v - 200));   // voir build_dem.py
+const demCache = new Map();
+function chargerDem(x, y) {
+  const k = x + '/' + y;
+  if (!demCache.has(k)) {
+    demCache.set(k, new Promise(ok => {
+      const im = new Image();
+      im.onload = () => {
+        const c = document.createElement('canvas'); c.width = c.height = DEM_N;
+        const g = c.getContext('2d', {willReadFrequently: true}); g.drawImage(im, 0, 0);
+        const px = g.getImageData(0, 0, DEM_N, DEM_N).data, d = new Float32Array(DEM_N * DEM_N);
+        for (let i = 0; i < d.length; i++) d[i] = DEM_LUT[px[i * 4]];
+        ok(d);
+      };
+      im.onerror = () => ok(null);
+      im.src = `carte/dem/${DEM_Z}/${x}/${y}.png`;
+    }));
+    if (demCache.size > 60) demCache.delete(demCache.keys().next().value);
+  }
+  return demCache.get(k);
+}
+// Profondeur (m sous le zéro des cartes) en un point d'une tuile : interpolation bilinéaire
+function lireDem(D, u, v) {
+  u = Math.min(Math.max(u, 0), DEM_N - 1.001); v = Math.min(Math.max(v, 0), DEM_N - 1.001);
+  const c = Math.floor(u), r = Math.floor(v), fu = u - c, fv = v - r, i = r * DEM_N + c;
+  const a = D[i], b = D[i + 1], cc = D[i + DEM_N + 1], d = D[i + DEM_N];
+  return a * (1 - fu) * (1 - fv) + b * fu * (1 - fv) + cc * fu * fv + d * (1 - fu) * fv;
+}
+const COUL_TERRE = [242, 232, 186], COUL_ESTRAN = [176, 214, 152];
+const BANDES_P = [[2, [104, 170, 226]], [5, [132, 188, 236]], [10, [164, 207, 243]], [20, [196, 224, 248]], [30, [222, 238, 251]], [1e9, [248, 251, 254]]];
+function couleurProf(d) { if (d !== d || d < -10.5) return COUL_TERRE; if (d < 0) return COUL_ESTRAN; for (const [m, c] of BANDES_P) if (d < m) return c; return BANDES_P[5][1]; }
+const NIV_MAJ = [0, 5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90];
+const NIV_MIN = [1, 2, 3, 4, 6, 7, 8, 9, 12, 14, 16, 18, 22, 24, 26, 28, 35, 45];
+
+function dessinerTuile(cv, D, u0, v0, span, z) {
+  const W = cv.width, k = W / span, g = cv.getContext('2d');
+  // 1. Couleurs (un calcul par pixel de l'écran)
+  const img = g.createImageData(W, W), px = img.data;
+  for (let j = 0; j < W; j++) {
+    const v = v0 + (j + .5) / k - .5;
+    for (let i = 0; i < W; i++) {
+      const c = couleurProf(lireDem(D, u0 + (i + .5) / k - .5, v)), o = (j * W + i) * 4;
+      px[o] = c[0]; px[o + 1] = c[1]; px[o + 2] = c[2]; px[o + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  // 2. Lignes de sonde (« marching squares » : interpolation linéaire entre points de mesure)
+  const niveaux = z >= 15 ? NIV_MAJ.concat(NIV_MIN) : NIV_MAJ;
+  const majeur = new Set(NIV_MAJ);
+  const c0 = Math.max(0, Math.floor(u0) - 1), c1 = Math.min(DEM_N - 2, Math.ceil(u0 + span) + 1);
+  const r0 = Math.max(0, Math.floor(v0) - 1), r1 = Math.min(DEM_N - 2, Math.ceil(v0 + span) + 1);
+  const X = u => (u - u0 + .5) * k, Y = v => (v - v0 + .5) * k;
+  const chemins = new Map(), etiquettes = new Map();
+  for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+    const i = r * DEM_N + c, a = D[i], b = D[i + 1], cc = D[i + DEM_N + 1], d = D[i + DEM_N];
+    const mn = Math.min(a, b, cc, d), mx = Math.max(a, b, cc, d);
+    for (const L of niveaux.concat(mn < -10.5 && mx > -10.5 ? [-10.5] : [])) {   // -10,5 : trait de côte
+      if (L <= mn || L > mx) continue;
+      const pts = [];
+      const bord = (p, q, x1, y1, x2, y2) => { if ((p < L) !== (q < L)) { const t = (L - p) / (q - p); pts.push([X(x1 + (x2 - x1) * t), Y(y1 + (y2 - y1) * t)]); } };
+      bord(a, b, c, r, c + 1, r); bord(b, cc, c + 1, r, c + 1, r + 1); bord(d, cc, c, r + 1, c + 1, r + 1); bord(a, d, c, r, c, r + 1);
+      if (pts.length < 2) continue;
+      if (!chemins.has(L)) chemins.set(L, new Path2D());
+      const p = chemins.get(L);
+      p.moveTo(pts[0][0], pts[0][1]); p.lineTo(pts[1][0], pts[1][1]);
+      if (pts.length === 4) { p.moveTo(pts[2][0], pts[2][1]); p.lineTo(pts[3][0], pts[3][1]); }
+      if (majeur.has(L) && L > 0) {   // candidat pour l'étiquette : le point le plus proche du centre
+        const mx2 = (pts[0][0] + pts[1][0]) / 2, my2 = (pts[0][1] + pts[1][1]) / 2, dc = (mx2 - W / 2) ** 2 + (my2 - W / 2) ** 2;
+        const e = etiquettes.get(L);
+        if (mx2 > W * .1 && mx2 < W * .9 && my2 > W * .08 && my2 < W * .92 && (!e || dc < e[2])) etiquettes.set(L, [mx2, my2, dc]);
+      }
+    }
+  }
+  const dpr = W / 256;
+  for (const [L, p] of chemins) {
+    g.strokeStyle = L < 0 ? 'rgb(110,105,80)' : L === 0 ? 'rgb(40,70,110)' : majeur.has(L) ? 'rgba(55,85,125,.9)' : 'rgba(80,115,155,.55)';
+    g.lineWidth = (L === 0 ? 1.4 : majeur.has(L) ? 1.1 : .7) * dpr;
+    g.stroke(p);
+  }
+  // 3. Étiquettes de profondeur
+  g.font = `600 ${10 * dpr}px -apple-system, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.lineJoin = 'round'; g.lineWidth = 3 * dpr; g.strokeStyle = 'rgba(255,255,255,.95)'; g.fillStyle = 'rgb(30,60,100)';
+  const posees = [];
+  for (const [L, [x, y]] of [...etiquettes].sort((p, q) => p[1][2] - q[1][2])) {
+    if (posees.some(([a, b]) => Math.abs(a - x) < 40 * dpr && Math.abs(b - y) < 16 * dpr)) continue;
+    g.strokeText(L, x, y); g.fillText(L, x, y); posees.push([x, y]);
+    if (posees.length >= 5) break;
+  }
+}
+const CarteVecto = L.GridLayer.extend({
+  createTile(coords, done) {
+    const cv = document.createElement('canvas');
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    cv.width = cv.height = Math.round(256 * dpr); cv.style.width = cv.style.height = '256px';
+    const s = 2 ** (coords.z - DEM_Z), x14 = Math.floor(coords.x / s), y14 = Math.floor(coords.y / s);
+    chargerDem(x14, y14).then(D => {
+      if (D) try { dessinerTuile(cv, D, (coords.x - x14 * s) * DEM_N / s, (coords.y - y14 * s) * DEM_N / s, DEM_N / s, coords.z); } catch (e) {}
+      done(null, cv);
+    });
+    return cv;
+  }
+});
+carteMarine.addLayer(new CarteVecto({minZoom: DEM_Z, maxZoom: 20, bounds: CARTE_BOUNDS}));
+
+// Toucher la carte : profondeur à cet endroit, et hauteur d'eau maintenant avec la marée
+async function profondeurEn(ll) {
+  const p = map.project(ll, DEM_Z), x14 = Math.floor(p.x / 256), y14 = Math.floor(p.y / 256);
+  const D = await chargerDem(x14, y14);
+  if (!D) return undefined;
+  return lireDem(D, (p.x - x14 * 256) / 256 * DEM_N - .5, (p.y - y14 * 256) / 256 * DEM_N - .5);
+}
+map.on('click', async e => {
+  if ($('#bandeau').style.display === 'flex' || !map.hasLayer(carteMarine)) return;
+  const d = await profondeurEn(e.latlng);
+  if (d === undefined) return;
+  let txt;
+  if (d !== d || d < -10.5) txt = '<b>Terre</b>';
+  else {
+    let h = null; try { h = Maree.hauteur(Date.now()); } catch (err) {}
+    txt = d < 0 ? `<b>Estran</b> : découvre de ${(-d).toFixed(1).replace('.', ',')} m à marée basse extrême`
+                : `<b>${d.toFixed(1).replace('.', ',')} m</b> sous le zéro des cartes`;
+    if (h != null) {
+      const eau = d + h;
+      txt += `<br>Maintenant : ${eau > 0 ? '≈ <b>' + eau.toFixed(1).replace('.', ',') + ' m d\'eau</b>' : '<b>à sec</b>'}`
+          + `<br><span class="petit">marée calculée à Brest (+${h.toFixed(1).replace('.', ',')} m)${e.latlng.lng > -4 ? ', un peu moins de marnage dans le Morbihan' : ''}</span>`;
+    }
+  }
+  L.popup({closeButton: false}).setLatLng(e.latlng).setContent(txt).openOn(map);
+});
 const fonds = {
   'Carte marine': carteMarine,
   'Plan': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}),
