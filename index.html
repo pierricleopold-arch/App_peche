@@ -67,13 +67,14 @@ a{color:var(--bleu)}
 <div id="voile"></div>
 <div id="sheet"></div>
 <div id="toast"></div>
+<div id="horsLigne" style="display:none;position:fixed;top:calc(8px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:1100;background:#566;color:#fff;font-size:12px;padding:4px 10px;border-radius:10px">Hors ligne · tout est enregistré sur le téléphone</div>
 <input type="file" id="fichier" accept="image/*" multiple hidden>
 <input type="file" id="fichierJson" accept="application/json,.json" hidden>
 <input type="file" id="fichierIA" accept="image/*" multiple hidden>
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '3.1';
+const VERSION = '3.3';
 const nb = p => Math.max(1, Math.min(10, Number(p && p.nombre) || 1));   // nombre de poissons d'une prise (1 à 10)
 const nbTxt = p => nb(p) > 1 ? ` ×${nb(p) === 10 ? '10+' : nb(p)}` : '';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
@@ -205,7 +206,7 @@ function meteoAuto(f, lat, lng, date, vider = false) {
   Promise.all([getMeteo(lat, lng, date), getHoule(lat, lng, date)]).then(([m, h]) => {
     if (!document.body.contains(f) || demande !== f._demande) return;
     const tout = Object.assign({}, m || {}, h || {});
-    et.textContent = m ? (h ? '(récupérée automatiquement, modifiable)' : '(houle indisponible : à saisir)') : '(indisponible : saisis-la à la main)';
+    et.textContent = m ? (h ? '(récupérée automatiquement, modifiable)' : '(houle indisponible : à saisir)') : (navigator.onLine ? '(indisponible : saisis-la à la main)' : '(hors ligne : elle sera récupérée toute seule au retour du réseau)');
     MF.forEach(([k]) => { const el = f.elements['m_' + k]; if (el.value === '' && tout[k] != null) el.value = tout[k]; });
   });
 }
@@ -220,7 +221,18 @@ function mareeTexte(date) {
 
 /* ================= Carte ================= */
 const map = L.map('map', {zoomControl: false}).setView([47.8, -3.5], 7);
+// Carte marine maison : lignes de sonde calculées à partir des données du SHOM (MNT 100 m + Litto3D 5 m),
+// tuiles stockées dans le dossier « carte » de l'appli → marche hors ligne une fois téléchargée.
+const CARTE_BOUNDS = L.latLngBounds([46.95, -5.45], [48.85, -2.45]);
+const VIDE = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+const carteMarine = L.layerGroup([
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, opacity: 0.5, attribution: '© OpenStreetMap'}),
+  L.tileLayer('carte/{z}/{x}/{y}.png', {minZoom: 9, maxNativeZoom: 12, maxZoom: 19, bounds: CARTE_BOUNDS, errorTileUrl: VIDE}),
+  L.tileLayer('carte/{z}/{x}/{y}.png', {minZoom: 13, maxNativeZoom: 15, maxZoom: 19, bounds: CARTE_BOUNDS, errorTileUrl: VIDE,
+    attribution: 'Profondeurs : Shom (MNT façade Atlantique, Litto3D) — ne pas utiliser pour la navigation'}),
+]);
 const fonds = {
+  'Carte marine': carteMarine,
   'Plan': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '© OpenStreetMap'}),
   'Satellite': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {maxZoom: 19, attribution: 'Imagerie © Esri'}),
 };
@@ -243,8 +255,8 @@ calquesActifs.forEach(n => calques[n] && calques[n].addTo(map));
 const memoCalques = () => { try { localStorage.setItem('calques', JSON.stringify(Object.keys(calques).filter(n => map.hasLayer(calques[n])))); } catch (e) {} };
 map.on('overlayadd overlayremove', memoCalques);
 let fondChoisi = 'Plan';
-try { fondChoisi = localStorage.getItem('fond') || 'Plan'; } catch (e) {}
-(fonds[fondChoisi] || fonds['Plan']).addTo(map);
+try { fondChoisi = localStorage.getItem('fond') || 'Carte marine'; } catch (e) {}
+(fonds[fondChoisi] || carteMarine).addTo(map);
 L.control.layers(fonds, calques, {position: 'topright'}).addTo(map);
 map.on('baselayerchange', e => { try { localStorage.setItem('fond', e.name); } catch (err) {} });
 
@@ -536,6 +548,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
     p.leurre = val(f, 'leurre'); p.heure = fromInput(val(f, 'heure')) || p.heure;
     p.relache = f.elements.relache.checked; p.notes = val(f, 'notes'); p.nombre = Number(f.elements.nombre.value) || 1;
     p.meteo = lireMeteo(f); p.lune = lune(new Date(p.heure));
+    if (p.meteo.vent == null) p.meteoAFaire = true; else delete p.meteoAFaire; // hors ligne : la météo sera récupérée au retour du réseau
     if (p._photo) { p.photo = p.id; await put('photos', p._photo, p.id); delete p._photo; } delete p._fichier;
     if (p._dateInconnue) { // la date vient d'être donnée : on range la prise dans la bonne sortie
       delete p._dateInconnue;
@@ -618,6 +631,7 @@ function formSortie(s, nouveau) {
   const lire = () => {
     s.lieu = val(f, 'lieu'); s.debut = fromInput(val(f, 'debut')) || s.debut; s.fin = fromInput(val(f, 'fin'));
     s.leurres = val(f, 'leurres'); s.notes = val(f, 'notes'); s.meteo = lireMeteo(f);
+    if (s.meteo.vent == null) s.meteoAFaire = true; else delete s.meteoAFaire;
   };
   f.onsubmit = async e => { e.preventDefault(); lire(); await sauverSortie(s); fermer(); toast('Sortie enregistrée'); };
   $('#ajPhoto').onclick = () => {
@@ -692,6 +706,10 @@ function carnet() {
     <label>Ton prénom (pour savoir qui a pris quoi dans les données partagées)</label>
     <input id="nomPecheur" value="${esc(pecheur())}" placeholder="ex : Pierric">
     <div class="ligne"><button id="expLeger">📤 Partager mes données (sans photos)</button></div>
+    <h3>🗺️ Carte marine hors ligne</h3>
+    <p class="petit" id="carteEtat">Télécharge la carte une fois (en Wi-Fi) pour l'avoir en mer sans réseau.</p>
+    <div class="ligne"><button class="sec" id="dlCarte">⬇️ Télécharger la carte marine</button></div>
+    <div class="ligne"><button class="sec" id="expGPX">📍 Exporter mes prises en GPX (Navionics, C-Map…)</button></div>
     <div class="ligne"><button class="sec" id="exp">Sauvegarde complète</button><button class="sec" id="imp">📥 Importer</button></div>
     <p class="petit">Pour combiner deux téléphones : chacun touche « Partager », envoie le fichier à l'autre (AirDrop, WhatsApp…), et l'autre touche « Importer ». Les sorties déjà présentes ne sont pas dupliquées.</p>
     <div class="ligne"><button class="sec" id="annuler">Fermer</button></div>`);
@@ -703,6 +721,9 @@ function carnet() {
   document.querySelectorAll('[data-ia]').forEach(b => b.onclick = () => { iaCible = b.dataset.ia; $('#fichierIA').value = ''; $('#fichierIA').click(); });
   $('#exp').onclick = () => exporter(true);
   $('#expLeger').onclick = () => exporter(false);
+  $('#expGPX').onclick = exporterGPX;
+  $('#dlCarte').onclick = telechargerCarte;
+  etatCarte();
   $('#nomPecheur').onchange = e => { try { localStorage.setItem('pecheur', e.target.value.trim()); } catch (err) {} toast('Prénom enregistré'); };
   $('#imp').onclick = () => { $('#fichierJson').value = ''; $('#fichierJson').click(); };
 }
@@ -879,6 +900,78 @@ function afficherResultats(candidats, z) {
   zoneRes.scrollIntoView({behavior: 'smooth'});
 }
 
+/* ================= Hors ligne ================= */
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+function majEnLigne() { $('#horsLigne').style.display = navigator.onLine ? 'none' : 'block'; }
+window.addEventListener('online', () => { majEnLigne(); completerMeteo(); });
+window.addEventListener('offline', majEnLigne);
+// Récupère la météo et la houle des prises enregistrées sans réseau
+let completionEnCours = false;
+async function completerMeteo() {
+  if (completionEnCours || !navigator.onLine) return;
+  completionEnCours = true;
+  let n = 0;
+  for (const s of sorties) {
+    let change = false;
+    const cibles = [[s, s.debut, s.lat, s.lng], ...s.prises.map(p => [p, p.heure, p.lat, p.lng])];
+    for (const [o, date, la, lo] of cibles) {
+      if (!o.meteoAFaire) continue;
+      const [m, h] = await Promise.all([getMeteo(la, lo, date), getHoule(la, lo, date)]);
+      if (!m) continue;
+      o.meteo = Object.assign(o.meteo || {}, m, h || {}, {unite: 'kn'}); delete o.meteoAFaire; change = true; n++;
+    }
+    if (change) await put('sorties', JSON.parse(JSON.stringify(s, (k, v) => k.startsWith('_') ? undefined : v)));
+  }
+  completionEnCours = false;
+  if (n) toast(`🌐 Météo récupérée pour ${n} prise(s)/sortie(s) enregistrée(s) hors ligne`, 5000);
+}
+
+/* ================= Carte marine hors ligne ================= */
+async function etatCarte() {
+  try {
+    const c = await caches.open('carte-v1'); const n = (await c.keys()).length;
+    if ($('#carteEtat') && n) $('#carteEtat').textContent = `${n} morceaux de carte enregistrés sur le téléphone.`;
+  } catch (e) {}
+}
+async function telechargerCarte() {
+  const b = $('#dlCarte'); b.disabled = true;
+  try {
+    const liste = await (await fetch('carte/liste.json', {cache: 'no-store'})).json();
+    const c = await caches.open('carte-v1');
+    const deja = new Set((await c.keys()).map(r => new URL(r.url).pathname.split('/carte/')[1]));
+    const aFaire = liste.filter(t => !deja.has(t + '.png'));
+    let fait = 0, erreurs = 0;
+    const travailleur = async () => {
+      while (aFaire.length) {
+        const t = aFaire.pop();
+        try { const r = await fetch(`carte/${t}.png`); if (r.ok) await c.put(`carte/${t}.png`, r); else erreurs++; } catch (e) { erreurs++; }
+        fait++; if (fait % 25 === 0) b.textContent = `⬇️ ${fait} / ${fait + aFaire.length}…`;
+      }
+    };
+    await Promise.all(Array.from({length: 6}, travailleur));
+    b.textContent = erreurs ? `⚠️ ${erreurs} morceaux manquants : réessaie` : '✅ Carte marine enregistrée';
+    etatCarte();
+  } catch (e) { b.textContent = '⬇️ Télécharger la carte marine'; toast('Téléchargement impossible : ' + e.message, 6000); }
+  b.disabled = false;
+}
+
+/* ================= Export GPX (pour voir ses prises dans Navionics, C-Map…) ================= */
+function exporterGPX() {
+  const x = t => String(t ?? '').replace(/[<>&"']/g, c => ({'<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;'}[c]));
+  const pts = sorties.flatMap(s => s.prises.map(p => {
+    const m = p.meteo || {};
+    let mar = ''; try { const t = Maree.situation(p.heure); mar = `Coef ${t.coef}, ${fmtDtPM(t.dtPM)}`; } catch (e) {}
+    const nom = `${p.espece || 'Prise'}${nbTxt(p)}${p.taille ? ' ' + p.taille + 'cm' : ''}`;
+    const desc = `${fmt(p.heure)} · ${mar} · vent ${m.dir || '?'} ${m.vent ?? '?'} nds · houle ${m.houle ?? '?'} m${p.leurre ? ' · ' + p.leurre : ''}`;
+    return `  <wpt lat="${p.lat.toFixed(6)}" lon="${p.lng.toFixed(6)}"><time>${new Date(p.heure).toISOString()}</time><name>${x(nom)}</name><desc>${x(desc)}</desc></wpt>`;
+  }));
+  const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Carnet de peche" xmlns="http://www.topografix.com/GPX/1/1">\n${pts.join('\n')}\n</gpx>\n`;
+  const nom = `prises-${ymd(new Date())}.gpx`;
+  const fichier = new File([gpx], nom, {type: 'application/gpx+xml'});
+  if (navigator.canShare && navigator.canShare({files: [fichier]})) return navigator.share({files: [fichier], title: nom}).catch(() => {});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(fichier); a.download = nom; document.body.appendChild(a); a.click(); a.remove();
+}
+
 /* ================= Démarrage ================= */
 $('#bPrise').onclick = choixPrise;
 function choixPrise() {
@@ -922,10 +1015,12 @@ window.addEventListener('error', e => toast('Erreur : ' + e.message, 10000));
 window.addEventListener('unhandledrejection', e => toast('Erreur : ' + (e.reason && e.reason.message || e.reason), 10000));
 
 (async () => {
+  majEnLigne();
   try { navigator.storage?.persist?.(); } catch (e) {}
   sorties = await getAll('sorties');
   for (const s of sorties) if (convertirSortie(s)) await put('sorties', s);
   rendre();
+  completerMeteo();
   const pts = sorties.flatMap(s => s.prises.length ? s.prises.map(p => [p.lat, p.lng]) : [[s.lat, s.lng]]);
   if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.3), {maxZoom: 14});
 })();
