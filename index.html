@@ -78,11 +78,10 @@ a{color:var(--bleu)}
 <div id="horsLigne" style="display:none;position:fixed;top:calc(8px + env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:1100;background:#566;color:#fff;font-size:12px;padding:4px 10px;border-radius:10px">Hors ligne · tout est enregistré sur le téléphone</div>
 <input type="file" id="fichier" accept="image/*" multiple hidden>
 <input type="file" id="fichierJson" accept="application/json,.json" hidden>
-<input type="file" id="fichierIA" accept="image/*" multiple hidden>
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '4.1';
+const VERSION = '4.2';
 const nb = p => Math.max(1, Math.min(10, Number(p && p.nombre) || 1));   // nombre de poissons d'une prise (1 à 10)
 const nbTxt = p => nb(p) > 1 ? ` ×${nb(p) === 10 ? '10+' : nb(p)}` : '';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
@@ -675,6 +674,7 @@ async function entrainer(espece, files) {
   let ok = 0, ko = 0, raison = '';
   for (let i = 0; i < files.length; i++) {
     toast(`Apprentissage ${espece} : ${i + 1}/${files.length}…`, 15000);
+    await new Promise(r => setTimeout(r, 0));   // laisse l'écran se mettre à jour
     try { const d = await reduire(files[i], 448); await ajouterEmpreinte({id: 'ent_' + uid(), espece, v: await empreinteDe(d), source: 'entrainement', m: FEAT_VERSION}); ok++; }
     catch (e) { ko++; raison = raison || (e && e.message) || String(e); }
   }
@@ -703,9 +703,10 @@ function reduire(file, max = 1600) {
       const k = Math.min(1, max / Math.max(img.width, img.height));
       const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
       c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-      URL.revokeObjectURL(url); res(c.toDataURL('image/jpeg', 0.82));
+      URL.revokeObjectURL(url); const d = c.toDataURL('image/jpeg', 0.82);
+      c.width = c.height = 0; img.src = ''; res(d);   // libère la mémoire tout de suite (iPhone)
     };
-    img.onerror = rej; img.src = url;
+    img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('photo illisible')); }; img.src = url;
   });
 }
 
@@ -1030,8 +1031,8 @@ function reglages(section) {
   $('#dlCarte').onclick = telechargerCarte; etatCarte();
   // IA
   majIA(); rattraperPrises();
-  document.querySelectorAll('[data-ia]').forEach(b => b.onclick = () => { iaCible = b.dataset.ia; $('#fichierIA').value = ''; $('#fichierIA').click(); });
-  $('#iaTest').onclick = () => { iaCible = '?test'; $('#fichierIA').value = ''; $('#fichierIA').click(); };
+  document.querySelectorAll('[data-ia]').forEach(b => b.onclick = () => choisirPhotosIA(b.dataset.ia, true));
+  $('#iaTest').onclick = () => choisirPhotosIA('?test', false);
   $('#iaRaz').onclick = async () => {
     if (!confirm("Effacer tout ce que l'IA a appris ?")) return;
     for (const e of await lesEmpreintes()) await del('empreintes', e.id);
@@ -1322,15 +1323,37 @@ function priseSansPhoto(lat, lng, heure, src) {
 $('#bCarnet').onclick = carnet;
 $('#bReglages').onclick = () => reglages();
 $('#bPars').onclick = jePars;
-let iaCible = null;
-$('#fichierIA').onchange = async e => {
-  const fs = [...(e.target.files || [])]; if (!fs.length || !iaCible) return;
-  if (iaCible !== '?test') return entrainer(iaCible, fs);
+/* Sélecteur de photos pour l'IA : un champ NEUF à chaque fois (sur iPhone, réutiliser le même champ caché
+   fait parfois que la 2e sélection n'arrive jamais à l'appli). Une trace est gardée pendant la sélection :
+   si iOS relance l'appli (trop de photos d'un coup → mémoire pleine), on le dit au retour. */
+function choisirPhotosIA(cible, multiple) {
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = 'image/*'; inp.multiple = multiple;
+  inp.style.cssText = 'position:fixed;left:-1000px;top:0;width:1px;height:1px;opacity:0';
+  document.body.appendChild(inp);
+  try { sessionStorage.setItem('iaEnAttente', JSON.stringify({cible, t: Date.now()})); } catch (e) {}
+  const fin = () => { try { sessionStorage.removeItem('iaEnAttente'); } catch (e) {} setTimeout(() => inp.remove(), 1000); };
+  inp.addEventListener('cancel', fin);
+  inp.addEventListener('change', () => {
+    const fs = [...(inp.files || [])]; fin();
+    if (!fs.length) return toast("Aucune photo reçue par l'appli. Réessaie, éventuellement avec moins de photos.", 7000);
+    traiterPhotosIA(cible, fs);
+  });
+  inp.click();
+}
+try {
+  const att = JSON.parse(sessionStorage.getItem('iaEnAttente') || 'null');
+  sessionStorage.removeItem('iaEnAttente');
+  if (att && Date.now() - att.t < 5 * 60e3)
+    setTimeout(() => toast("⚠️ Les photos n'ont pas été reçues : l'iPhone a relancé l'appli pendant la sélection (sans doute trop de photos d'un coup). Réessaie par paquets de 10 photos environ.", 12000), 1500);
+} catch (e) {}
+async function traiterPhotosIA(iaCible, fs) {
+  if (iaCible !== '?test') { toast(`📷 ${fs.length} photo(s) reçue(s), apprentissage ${iaCible}…`, 15000); return entrainer(iaCible, fs); }
   try {   // test : que dit l'IA de cette photo ?
     const r = await reconnaitre(await reduire(fs[0], 448));
     toast(r ? `🤖 ${r.espece} (${Math.round(r.confiance * 100)} %)${r.confiance < .6 ? ' : pas sûr, le bar serait gardé par défaut' : ''}` : "🤖 Apprends-lui d'abord au moins 2 espèces", 7000);
   } catch (err) { toast('🤖 Erreur : ' + (err.message || err), 8000); }
-};
+}
 $('#fichier').onchange = e => {
   const fs = [...(e.target.files || [])]; const c = cible; cible = null;
   if (!fs.length) return toast("Aucune photo reçue par l'appli.", 6000);
