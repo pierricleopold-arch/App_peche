@@ -3,10 +3,10 @@
    - Bibliothèques (CDN) et modèle de reconnaissance : copie locale d'abord.
    - Fonds de carte : chaque tuile vue est gardée (dans la limite de MAX_TUILES) pour être revue hors ligne.
    - Météo : jamais mise en cache (l'appli la redemande au retour du réseau). */
-const VERSION_CACHE = 'carnet-v1';
+const VERSION_CACHE = 'carnet-v2';
 const APP = 'app-' + VERSION_CACHE, LIBS = 'libs-' + VERSION_CACHE, TUILES = 'tuiles-' + VERSION_CACHE;
 const MAX_TUILES = 6000;
-const CARTE = 'carte-v1';   // carte marine maison : jamais effacée lors des mises à jour
+const CARTE = 'carte-v2';   // carte marine maison : jamais effacée lors des mises à jour
 const FICHIERS_APP = ['./', 'index.html', 'maree.js', 'manifest.json', 'icon-512.png', 'apple-touch-icon.png'];
 const LIBS_URLS = [
   'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css',

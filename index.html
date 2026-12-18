@@ -48,6 +48,13 @@ input,select,textarea{width:100%;font:inherit;font-size:16px;padding:9px;border:
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(80px + env(safe-area-inset-bottom));background:rgba(20,30,40,.92);color:#fff;padding:10px 14px;border-radius:12px;z-index:3000;max-width:90%;font-size:14px;display:none;text-align:center}
 a{color:var(--bleu)}
 .pt{border:2px solid #fff;border-radius:50%;color:#fff;font:700 12px/1 -apple-system,sans-serif;display:flex;align-items:center;justify-content:center;box-shadow:0 1px 3px rgba(0,0,0,.4)}
+.reg summary{font-weight:700;font-size:16px;color:var(--bleu);padding:12px 0;cursor:pointer;list-style:none;border-top:1px solid #e3e9ee}
+.reg summary::-webkit-details-marker{display:none}
+.reg summary::after{content:'›';float:right;transition:transform .2s;font-size:20px;line-height:16px}
+.reg[open] summary::after{transform:rotate(90deg)}
+.reg > div{padding-bottom:12px}
+.interrupteur{display:flex;align-items:center;justify-content:space-between;margin:10px 0;font-size:15px}
+.interrupteur input{width:auto;transform:scale(1.3)}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
 .chip{background:#fff;color:#1b2733;border:2px solid var(--c);padding:9px 13px;font-weight:600}
 .chip.on{background:var(--c);color:#fff}
@@ -63,6 +70,7 @@ a{color:var(--bleu)}
   <button id="bPrise">🎣 Prise</button>
   <button id="bPars" class="sec">🧭 Je pars</button>
   <button id="bCarnet" class="sec">📋 Carnet</button>
+  <button id="bReglages" class="sec" style="flex:0 0 52px" aria-label="Réglages">⚙️</button>
 </div>
 <div id="voile"></div>
 <div id="sheet"></div>
@@ -74,7 +82,7 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '3.5';
+const VERSION = '4.0';
 const nb = p => Math.max(1, Math.min(10, Number(p && p.nombre) || 1));   // nombre de poissons d'une prise (1 à 10)
 const nbTxt = p => nb(p) > 1 ? ` ×${nb(p) === 10 ? '10+' : nb(p)}` : '';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
@@ -232,35 +240,45 @@ const carteMarine = L.layerGroup([
     attribution: 'Profondeurs : Shom (MNT façade Atlantique, Litto3D) — ne pas utiliser pour la navigation'}),
 ]);
 
-/* ===== Carte marine vectorielle : à partir du zoom 14, l'appli reçoit les PROFONDEURS (une tous les ~3 m).
-   Chaque zone (tuile de profondeur 512 x 512) est préparée UNE fois, en arrière-plan (« worker ») :
-   - une image des couleurs, que la carte graphique agrandit ensuite instantanément ;
-   - les lignes de sonde, rangées par petits blocs, redessinées nettes à chaque zoom.
-   Zoomer ou déplacer la carte ne fait plus que réafficher ce qui est déjà prêt. ===== */
-const DEM_Z = 14, DEM_N = 512, BLOC = 64, NB = DEM_N / BLOC;
+/* ===== Carte marine vectorielle : à partir du zoom 14, l'appli reçoit les PROFONDEURS
+   (zoom 14 : une tous les ~3 m partout ; zoom 16 : une tous les ~0,8 m sur la bande côtière, relevés au mètre).
+   Chaque tuile est préparée UNE fois en arrière-plan (« worker ») : image des couleurs + lignes de sonde par blocs.
+   Zoomer ou déplacer la carte ne fait que réafficher ce qui est prêt. ===== */
+const DEM_N = 512, BLOC = 64, NB = DEM_N / BLOC;
 const TERRE_D = -12;   // la terre est codée comme une « profondeur » de -12 m : la côte s'interpole proprement
 const DEM_LUT = new Float32Array(256);
-for (let v = 0; v < 256; v++) DEM_LUT[v] = v === 0 ? TERRE_D : (v <= 200 ? v / 4 - 10 : 40 + (v - 200));   // voir build_dem.py
+for (let v = 0; v < 256; v++) DEM_LUT[v] = v === 0 ? TERRE_D : (v <= 200 ? v / 4 - 10 : 40 + (v - 200));   // voir tuiles2.py
 const NIV_MAJ = [0, 5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90];
 const NIV_MIN = [1, 2, 3, 4, 6, 7, 8, 9, 12, 14, 16, 18, 22, 24, 26, 28, 35, 45];
-// Style « Navionics » : bleus marqués jusqu'à 8 m, blanc au-delà, lignes noires
-const PALETTE = {terre: [244, 231, 170], estran: [160, 207, 135], b2: [62, 142, 214], b5: [103, 170, 230], b8: [152, 201, 243], blanc: [255, 255, 255]};
+// Réglages de la carte (Réglages → Carte marine)
+const REG_DEF = {blanc: 5, roches: true, epaves: true};
+let REG = Object.assign({}, REG_DEF);
+try { Object.assign(REG, JSON.parse(localStorage.getItem('reglagesCarte') || '{}')); } catch (e) {}
+const sauverReg = () => { try { localStorage.setItem('reglagesCarte', JSON.stringify(REG)); } catch (e) {} };
+// Style « Navionics » : terre jaune, estran vert vif, bleu dégradé jusqu'au blanc à la profondeur choisie, lignes noires
+const PALETTE = {terre: [248, 232, 140], estran: [153, 204, 0], fonce: [40, 120, 210], clair: [200, 228, 250], blanc: [255, 255, 255]};
 
-// --- Travail lourd, fait hors de l'affichage (worker) : couleurs + lignes de sonde par blocs
 const WORKER_SRC = `
 const N=${DEM_N}, BLOC=${BLOC}, NB=${NB};
 const LUT=new Float32Array(256); for(let v=0;v<256;v++) LUT[v]= v===0 ? ${TERRE_D} : (v<=200 ? v/4-10 : 40+(v-200));
 const P=${JSON.stringify(PALETTE)};
-const COUL=new Uint8Array(256*3);
-for(let v=0;v<256;v++){ const d=LUT[v]; const c= v===0?P.terre : d<0?P.estran : d<2?P.b2 : d<5?P.b5 : d<8?P.b8 : P.blanc; COUL.set(c,v*3); }
 const MAJ=${JSON.stringify(NIV_MAJ)}, MIN=${JSON.stringify(NIV_MIN)};
+function palette(blanc){
+  const C=new Uint8Array(256*3);
+  for(let v=0;v<256;v++){ const d=LUT[v]; let c;
+    if(v===0) c=P.terre; else if(d<0) c=P.estran; else if(d>=blanc) c=P.blanc;
+    else { const t=d/blanc; c=[0,1,2].map(i=>Math.round(P.fonce[i]*(1-t)+P.clair[i]*t)); }
+    C.set(c,v*3); }
+  return C;
+}
 onmessage=e=>{
-  const {id,octets}=e.data, D=new Float32Array(N*N), rgba=new Uint8ClampedArray(N*N*4);
-  for(let i=0;i<N*N;i++){ const v=octets[i]; D[i]=LUT[v]; rgba[i*4]=COUL[v*3]; rgba[i*4+1]=COUL[v*3+1]; rgba[i*4+2]=COUL[v*3+2]; rgba[i*4+3]=255; }
-  // segments par bloc et par classe (0 = côte/0 m, 1 = lignes principales, 2 = lignes fines)
+  const {id,octets,blanc,lignes}=e.data, COUL=palette(blanc), rgba=new Uint8ClampedArray(N*N*4);
+  for(let i=0;i<N*N;i++){ const v=octets[i]; rgba[i*4]=COUL[v*3]; rgba[i*4+1]=COUL[v*3+1]; rgba[i*4+2]=COUL[v*3+2]; rgba[i*4+3]=255; }
+  if(!lignes){ postMessage({id,rgba,octets},[rgba.buffer,octets.buffer]); return; }
+  const D=new Float32Array(N*N); for(let i=0;i<N*N;i++) D[i]=LUT[octets[i]];
   const blocs=[]; for(let b=0;b<NB*NB;b++) blocs.push([[],[],[]]);
   const etiq=[];
-  const tous=MAJ.map(L=>[L,MAJ.indexOf(L)>=0]).concat(MIN.map(L=>[L,false]));
+  const tous=MAJ.map(L=>[L,true]).concat(MIN.map(L=>[L,false]));
   for(let r=0;r<N-1;r++) for(let c=0;c<N-1;c++){
     const i=r*N+c, a=D[i], b=D[i+1], cc=D[i+N+1], d=D[i+N];
     let mn=a,mx=a; if(b<mn)mn=b; if(b>mx)mx=b; if(cc<mn)mn=cc; if(cc>mx)mx=cc; if(d<mn)mn=d; if(d>mx)mx=d;
@@ -275,34 +293,38 @@ onmessage=e=>{
       if((d<L)!==(cc<L)) p.push(c+(L-d)/(cc-d), r+1);
       if((a<L)!==(d<L)) p.push(c, r+(L-a)/(d-a));
       if(p.length<4) continue;
-      const cl= (L<=0)?0 : maj?1 : 2, s=blk[cl];
+      const cl=(L<=0)?0:maj?1:2, s=blk[cl];
       s.push(p[0],p[1],p[2],p[3]); if(p.length===8) s.push(p[4],p[5],p[6],p[7]);
-      if(maj && L>0 && (r%BLOC===BLOC/2) ) etiq.push(p[0],p[1],L);
+      if(maj && L>0 && (r%BLOC===BLOC/2)) etiq.push(p[0],p[1],L);
     }
   }
   const out=blocs.map(k=>k.map(s=>new Float32Array(s)));
-  const tr=[rgba.buffer]; out.forEach(k=>k.forEach(s=>tr.push(s.buffer)));
-  postMessage({id,rgba,blocs:out,etiq:new Float32Array(etiq),octets},tr.concat([octets.buffer]));
+  const tr=[rgba.buffer,octets.buffer]; out.forEach(k=>k.forEach(s=>tr.push(s.buffer)));
+  postMessage({id,rgba,blocs:out,etiq:new Float32Array(etiq),octets},tr);
 };`;
 let travailleur = null;
 try { travailleur = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], {type: 'text/javascript'}))); } catch (e) {}
 const attentes = new Map();
 if (travailleur) travailleur.onmessage = e => { const f = attentes.get(e.data.id); attentes.delete(e.data.id); if (f) f(e.data); };
 
-const demCache = new Map();   // "x/y" → Promise<{octets, image, chemins[bloc][classe], etiq} | null>
-function chargerDem(x, y) {
-  const k = x + '/' + y;
-  if (demCache.has(k)) { const p = demCache.get(k); demCache.delete(k); demCache.set(k, p); return p; }   // garde les plus récentes
+// Index des tuiles au mètre disponibles (évite de demander des fichiers absents)
+let DEM16 = new Set();
+fetch('carte/dem16.json').then(r => r.ok ? r.json() : []).then(l => { DEM16 = new Set(l); if (vecto) vecto.redraw(); }).catch(() => {});
+
+const demCache = new Map();   // "z/x/y" → Promise<{octets, image, chemins, etiq} | null>
+function chargerDem(z, x, y) {
+  const k = z + '/' + x + '/' + y;
+  if (demCache.has(k)) { const p = demCache.get(k); demCache.delete(k); demCache.set(k, p); return p; }
   const p = (async () => {
     try {
-      const r = await fetch(`carte/dem/${DEM_Z}/${x}/${y}.png`);
+      const r = await fetch(`carte/dem/${z}/${x}/${y}.png`);
       if (!r.ok) return null;
       const bmp = await createImageBitmap(await r.blob());
       const c = document.createElement('canvas'); c.width = c.height = DEM_N;
       const g = c.getContext('2d', {willReadFrequently: true}); g.drawImage(bmp, 0, 0);
       const px = g.getImageData(0, 0, DEM_N, DEM_N).data, octets = new Uint8Array(DEM_N * DEM_N);
       for (let i = 0; i < octets.length; i++) octets[i] = px[i * 4];
-      const res = await new Promise(ok => { attentes.set(k, ok); travailleur.postMessage({id: k, octets}, [octets.buffer]); });
+      const res = await new Promise(ok => { attentes.set(k, ok); travailleur.postMessage({id: k, octets, blanc: REG.blanc, lignes: true}, [octets.buffer]); });
       const image = await createImageBitmap(new ImageData(res.rgba, DEM_N, DEM_N));
       const chemins = res.blocs.map(cls => cls.map(s => {
         if (!s.length) return null;
@@ -317,19 +339,64 @@ function chargerDem(x, y) {
   if (demCache.size > 48) demCache.delete(demCache.keys().next().value);
   return p;
 }
-function lireOctets(O, u, v) {   // profondeur interpolée en un point (coordonnées en pixels de la tuile)
+// Couleurs seules recalculées (changement du réglage « fond blanc »), sans refaire les lignes
+async function recolorer() {
+  for (const [k, p] of demCache) {
+    const Z = await p; if (!Z) continue;
+    const copie = Z.octets.slice();
+    const res = await new Promise(ok => { attentes.set(k + '#c', ok); travailleur.postMessage({id: k + '#c', octets: copie, blanc: REG.blanc, lignes: false}, [copie.buffer]); });
+    Z.image = await createImageBitmap(new ImageData(res.rgba, DEM_N, DEM_N));
+  }
+  if (vecto) vecto.redraw();
+}
+function lireOctets(O, u, v) {
   u = Math.min(Math.max(u, 0), DEM_N - 1.001); v = Math.min(Math.max(v, 0), DEM_N - 1.001);
   const c = Math.floor(u), r = Math.floor(v), fu = u - c, fv = v - r, i = r * DEM_N + c;
   const a = DEM_LUT[O[i]], b = DEM_LUT[O[i + 1]], cc = DEM_LUT[O[i + DEM_N + 1]], d = DEM_LUT[O[i + DEM_N]];
   return a * (1 - fu) * (1 - fv) + b * fu * (1 - fv) + cc * fu * fv + d * (1 - fu) * fv;
 }
+
+// ---- Têtes de roche (détectées dans les relevés) et épaves / obstructions (SHOM)
+let DANGERS = new Map();   // clé tuile z14 "x/y" → [[lon, lat, prof, type, texte], …]
+const cleZ14 = (lon, lat) => { const p = map.project([lat, lon], 14); return Math.floor(p.x / 256) + '/' + Math.floor(p.y / 256); };
+Promise.all(['carte/roches.json', 'carte/epaves.json'].map(u => fetch(u).then(r => r.ok ? r.json() : []).catch(() => [])))
+  .then(([roches, epaves]) => {
+    const M = new Map();
+    const ajout = (o) => { const k = cleZ14(o[0], o[1]); if (!M.has(k)) M.set(k, []); M.get(k).push(o); };
+    roches.forEach(([lo, la, d]) => ajout([lo, la, d, 'R', '']));
+    epaves.forEach(([lo, la, d, t, txt]) => ajout([lo, la, d, t, txt]));
+    DANGERS = M; if (vecto) vecto.redraw();
+  });
+function dessinerDangers(g, z, x, y, dpr) {
+  if (!REG.roches && !REG.epaves) return;
+  const s = 2 ** (z - 14), k14 = Math.floor(x / s) + '/' + Math.floor(y / s), L = DANGERS.get(k14);
+  if (!L) return;
+  const t = 6 * dpr;
+  for (const [lo, la, d, typ] of L) {
+    if (typ === 'R' ? !REG.roches : !REG.epaves) continue;
+    const p = map.project([la, lo], z), px = (p.x - x * 256) * dpr, py = (p.y - y * 256) * dpr;
+    if (px < -t || py < -t || px > 256 * dpr + t || py > 256 * dpr + t) continue;
+    g.lineCap = 'round';
+    if (typ === 'R') {   // tête de roche : croix rouge (style des cartes marines)
+      g.strokeStyle = '#fff'; g.lineWidth = 3.4 * dpr;
+      g.beginPath(); g.moveTo(px - t, py); g.lineTo(px + t, py); g.moveTo(px, py - t); g.lineTo(px, py + t); g.stroke();
+      g.strokeStyle = '#d10000'; g.lineWidth = 1.8 * dpr; g.stroke();
+      g.fillStyle = '#d10000';
+      for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) { g.beginPath(); g.arc(px + a * t * .55, py + b * t * .55, .9 * dpr, 0, 7); g.fill(); }
+    } else {   // épave (E) ou obstruction (O) : symbole sombre
+      g.strokeStyle = '#fff'; g.lineWidth = 3.4 * dpr;
+      g.beginPath(); g.moveTo(px - t * 1.2, py); g.lineTo(px + t * 1.2, py); g.moveTo(px - t * .5, py - t * .7); g.lineTo(px - t * .5, py + t * .7);
+      g.moveTo(px + t * .5, py - t * .7); g.lineTo(px + t * .5, py + t * .7); g.stroke();
+      g.strokeStyle = typ === 'E' ? '#6a1b9a' : '#333'; g.lineWidth = 1.8 * dpr; g.stroke();
+    }
+  }
+}
+
 const STYLE_TRAIT = [['rgb(0,0,0)', 1.3], ['rgb(15,15,15)', 1.0], ['rgba(0,0,0,.55)', .6]];
-function dessinerTuile(cv, Z, u0, v0, span, z) {
+function dessinerTuile(cv, Z, u0, v0, span, z, coords) {
   const W = cv.width, k = W / span, g = cv.getContext('2d'), dpr = W / 256;
-  // 1. couleurs : simple agrandissement de l'image préparée (fait par la carte graphique)
   g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
   g.drawImage(Z.image, u0, v0, span, span, 0, 0, W, W);
-  // 2. lignes : seulement les blocs visibles, tracés nets à la bonne épaisseur
   g.save(); g.setTransform(k, 0, 0, k, -(u0 - .5) * k, -(v0 - .5) * k);
   const b0 = Math.max(0, Math.floor((u0 - 1) / BLOC)), b1 = Math.min(NB - 1, Math.floor((u0 + span + 1) / BLOC));
   const l0 = Math.max(0, Math.floor((v0 - 1) / BLOC)), l1 = Math.min(NB - 1, Math.floor((v0 + span + 1) / BLOC));
@@ -338,7 +405,6 @@ function dessinerTuile(cv, Z, u0, v0, span, z) {
     for (let r = l0; r <= l1; r++) for (let c = b0; c <= b1; c++) { const p = Z.chemins[r * NB + c][cl]; if (p) g.stroke(p); }
   }
   g.restore();
-  // 3. étiquettes de profondeur
   g.font = `600 ${10 * dpr}px -apple-system, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
   g.lineJoin = 'round'; g.lineWidth = 3 * dpr; g.strokeStyle = 'rgba(255,255,255,.95)'; g.fillStyle = '#000';
   const E = Z.etiq, posees = [];
@@ -348,46 +414,71 @@ function dessinerTuile(cv, Z, u0, v0, span, z) {
     if (posees.some(([a, b]) => Math.abs(a - x) < 46 * dpr && Math.abs(b - y) < 20 * dpr)) continue;
     g.strokeText(E[i + 2], x, y); g.fillText(E[i + 2], x, y); posees.push([x, y]);
   }
+  dessinerDangers(g, z, coords.x, coords.y, dpr);
+}
+// Choix de la source : au mètre (zoom 16) si disponible, sinon ~3 m (zoom 14)
+function sourcePour(coords) {
+  if (coords.z >= 16) {
+    const s = 2 ** (coords.z - 16), x = Math.floor(coords.x / s), y = Math.floor(coords.y / s);
+    if (DEM16.has(x + '/' + y)) return {z: 16, x, y, s};
+  }
+  const s = 2 ** (coords.z - 14);
+  return {z: 14, x: Math.floor(coords.x / s), y: Math.floor(coords.y / s), s};
 }
 const CarteVecto = L.GridLayer.extend({
   createTile(coords, done) {
     const cv = document.createElement('canvas');
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     cv.width = cv.height = Math.round(256 * dpr); cv.style.width = cv.style.height = '256px';
-    const s = 2 ** (coords.z - DEM_Z), x14 = Math.floor(coords.x / s), y14 = Math.floor(coords.y / s);
-    chargerDem(x14, y14).then(Z => {
-      if (Z) try { dessinerTuile(cv, Z, (coords.x - x14 * s) * DEM_N / s, (coords.y - y14 * s) * DEM_N / s, DEM_N / s, coords.z); } catch (e) {}
+    const S = sourcePour(coords);
+    chargerDem(S.z, S.x, S.y).then(Z => {
+      if (Z) try { dessinerTuile(cv, Z, (coords.x - S.x * S.s) * DEM_N / S.s, (coords.y - S.y * S.s) * DEM_N / S.s, DEM_N / S.s, coords.z, coords); } catch (e) {}
       done(null, cv);
     });
     return cv;
   }
 });
-if (travailleur && window.createImageBitmap)
-  carteMarine.addLayer(new CarteVecto({minZoom: DEM_Z, maxZoom: 20, bounds: CARTE_BOUNDS, updateWhenZooming: false, keepBuffer: 4}));
-
-// Toucher la carte : profondeur à cet endroit, et hauteur d'eau maintenant avec la marée
-async function profondeurEn(ll) {
-  const p = map.project(ll, DEM_Z), x14 = Math.floor(p.x / 256), y14 = Math.floor(p.y / 256);
-  const Z = await chargerDem(x14, y14);
-  if (!Z) return undefined;
-  return lireOctets(Z.octets, (p.x - x14 * 256) / 256 * DEM_N - .5, (p.y - y14 * 256) / 256 * DEM_N - .5);
+let vecto = null;
+if (travailleur && window.createImageBitmap) {
+  vecto = new CarteVecto({minZoom: 14, maxZoom: 20, bounds: CARTE_BOUNDS, updateWhenZooming: false, keepBuffer: 4});
+  carteMarine.addLayer(vecto);
 }
+async function profondeurEn(ll) {
+  const p = map.project(ll, 16), q = map.project(ll, 14);
+  const k16 = Math.floor(p.x / 256) + '/' + Math.floor(p.y / 256);
+  if (DEM16.has(k16)) {
+    const x = Math.floor(p.x / 256), y = Math.floor(p.y / 256), Z = await chargerDem(16, x, y);
+    if (Z) return lireOctets(Z.octets, (p.x - x * 256) / 256 * DEM_N - .5, (p.y - y * 256) / 256 * DEM_N - .5);
+  }
+  const x = Math.floor(q.x / 256), y = Math.floor(q.y / 256), Z = await chargerDem(14, x, y);
+  if (!Z) return undefined;
+  return lireOctets(Z.octets, (q.x - x * 256) / 256 * DEM_N - .5, (q.y - y * 256) / 256 * DEM_N - .5);
+}
+const fmtM = v => v.toFixed(1).replace('.', ',');
 map.on('click', async e => {
   if ($('#bandeau').style.display === 'flex' || !map.hasLayer(carteMarine)) return;
+  // une roche ou une épave touchée ?
+  const pc = map.latLngToContainerPoint(e.latlng), L0 = DANGERS.get(cleZ14(e.latlng.lng, e.latlng.lat)) || [];
+  let proche = null, dmin = 22;
+  for (const o of L0) {
+    if (o[3] === 'R' ? !REG.roches : !REG.epaves) continue;
+    const q = map.latLngToContainerPoint([o[1], o[0]]), dd = Math.hypot(q.x - pc.x, q.y - pc.y);
+    if (dd < dmin) { dmin = dd; proche = o; }
+  }
+  let h = null; try { h = Maree.hauteur(Date.now()); } catch (err) {}
+  const maint = d => h == null ? '' : `<br>Maintenant : ${d + h > 0 ? '≈ <b>' + fmtM(d + h) + ' m d\'eau</b>' : '<b>découvert</b>'} <span class="petit">(marée de Brest)</span>`;
+  if (proche) {
+    const [lo, la, d, typ, txt] = proche;
+    const titre = typ === 'R' ? '✚ Tête de roche' : typ === 'E' ? '⚓ Épave' : '⚠️ Obstruction';
+    const prof = d == null ? 'profondeur inconnue' : d < 0 ? `découvre de ${fmtM(-d)} m` : `<b>${fmtM(d)} m</b> sous le zéro des cartes`;
+    L.popup({closeButton: false, maxWidth: 260}).setLatLng([la, lo]).setContent(`<b>${titre}</b><br>${prof}${d != null ? maint(d) : ''}${txt ? '<br><span class="petit">' + esc(txt) + '</span>' : ''}${typ === 'R' ? '<br><span class="petit">détectée dans les relevés laser du SHOM</span>' : '<br><span class="petit">source : SHOM</span>'}`).openOn(map);
+    return;
+  }
   const d = await profondeurEn(e.latlng);
   if (d === undefined) return;
   let txt;
   if (d !== d || d < -10.5) txt = '<b>Terre</b>';
-  else {
-    let h = null; try { h = Maree.hauteur(Date.now()); } catch (err) {}
-    txt = d < 0 ? `<b>Estran</b> : découvre de ${(-d).toFixed(1).replace('.', ',')} m à marée basse extrême`
-                : `<b>${d.toFixed(1).replace('.', ',')} m</b> sous le zéro des cartes`;
-    if (h != null) {
-      const eau = d + h;
-      txt += `<br>Maintenant : ${eau > 0 ? '≈ <b>' + eau.toFixed(1).replace('.', ',') + ' m d\'eau</b>' : '<b>à sec</b>'}`
-          + `<br><span class="petit">marée calculée à Brest (+${h.toFixed(1).replace('.', ',')} m)${e.latlng.lng > -4 ? ', un peu moins de marnage dans le Morbihan' : ''}</span>`;
-    }
-  }
+  else txt = (d < 0 ? `<b>Estran</b> : découvre de ${fmtM(-d)} m à marée basse extrême` : `<b>${fmtM(d)} m</b> sous le zéro des cartes`) + maint(d);
   L.popup({closeButton: false}).setLatLng(e.latlng).setContent(txt).openOn(map);
 });
 const fonds = {
@@ -484,27 +575,52 @@ function localiser() {
   });
 }
 
-/* ================= Reconnaissance des poissons (MobileNet + plus proches voisins) ================= */
+/* ================= Reconnaissance des poissons =================
+   Calculée entièrement sur le téléphone, sans rien télécharger : chaque photo est résumée par une
+   « empreinte » de couleurs (teinte, saturation, luminosité) et de texture (orientation des contrastes),
+   mesurée sur le centre de l'image où se trouve en général le poisson. Une nouvelle photo est comparée
+   aux photos apprises (plus proches voisins). Bar / lieu jaune / pagre ont des robes très différentes. */
 const ESPECES_IA = ['Bar', 'Lieu jaune', 'Pagre'];   // espèces reconnues ; si l'IA hésite → Bar
 const ESPECE_DEFAUT = 'Bar';
-let iaPromesse = null, empreintes = null;
-const chargerScript = src => new Promise((ok, ko) => { const e = document.createElement('script'); e.src = src; e.onload = ok; e.onerror = () => ko(new Error('script ' + src)); document.head.appendChild(e); });
-function chargerIA() {
-  if (!iaPromesse) iaPromesse = (async () => {
-    if (!window.tf) await chargerScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
-    if (!window.mobilenet) await chargerScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js');
-    return mobilenet.load({version: 2, alpha: 1.0});
-  })().catch(e => { iaPromesse = null; throw e; });
-  return iaPromesse;
-}
-const chargerImage = src => new Promise((ok, ko) => { const im = new Image(); im.onload = () => ok(im); im.onerror = ko; im.src = src; });
+const FEAT_VERSION = 'couleur1';
+let empreintes = null;
+const chargerIA = () => Promise.resolve(true);
+const chargerImage = src => new Promise((ok, ko) => { const im = new Image(); im.onload = () => ok(im); im.onerror = () => ko(new Error('image illisible')); im.src = src; });
 async function empreinteDe(dataUrl) {
-  const modele = await chargerIA(), img = await chargerImage(dataUrl);
-  const t = modele.infer(img, true), v = Array.from(await t.data()); t.dispose();
+  const img = await chargerImage(dataUrl);
+  const S = 96, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d', {willReadFrequently: true});
+  const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height, k = .7;
+  g.drawImage(img, w * (1 - k) / 2, h * (1 - k) / 2, w * k, h * k, 0, 0, S, S);
+  const px = g.getImageData(0, 0, S, S).data;
+  const H = new Float32Array(36), V = new Float32Array(6), Sa = new Float32Array(4), T = new Float32Array(8), gris = new Float32Array(S * S);
+  for (let i = 0; i < S * S; i++) {
+    const r = px[i * 4] / 255, gg = px[i * 4 + 1] / 255, b = px[i * 4 + 2] / 255;
+    const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), sat = mx ? (mx - mn) / mx : 0;
+    let hh = 0;
+    if (mx > mn) { hh = mx === r ? ((gg - b) / (mx - mn)) % 6 : mx === gg ? (b - r) / (mx - mn) + 2 : (r - gg) / (mx - mn) + 4; hh = (hh * 60 + 360) % 360; }
+    H[(Math.floor(hh / 30) % 12) * 3 + Math.min(2, Math.floor(sat * 3))]++;
+    V[Math.min(5, Math.floor(mx * 6))]++; Sa[Math.min(3, Math.floor(sat * 4))]++;
+    gris[i] = .3 * r + .59 * gg + .11 * b;
+  }
+  for (let y = 1; y < S - 1; y++) for (let x = 1; x < S - 1; x++) {
+    const i = y * S + x, gx = gris[i + 1] - gris[i - 1], gy = gris[i + S] - gris[i - S], m = Math.hypot(gx, gy);
+    if (m > .04) T[Math.min(7, Math.floor((Math.atan2(gy, gx) + Math.PI) / (2 * Math.PI) * 8))] += m;
+  }
+  const v = [];
+  [[H, 1.5], [V, .7], [Sa, .7], [T, .8]].forEach(([a, poids]) => { const s = a.reduce((x, y) => x + y, 0) || 1; a.forEach(x => v.push(Math.sqrt(x / s) * poids)); });
   const n = Math.hypot(...v) || 1;
-  return v.map(x => Math.round(x / n * 1e4) / 1e4); // vecteur normé (cosinus = produit scalaire)
+  return v.map(x => Math.round(x / n * 1e4) / 1e4);
 }
-async function lesEmpreintes() { if (!empreintes) empreintes = await getAll('empreintes'); return empreintes; }
+async function lesEmpreintes() {
+  if (!empreintes) {
+    empreintes = await getAll('empreintes');
+    const vieilles = empreintes.filter(e => e.m !== FEAT_VERSION);   // anciennes empreintes (ancien modèle) : on les retire
+    for (const e of vieilles) await del('empreintes', e.id);
+    empreintes = empreintes.filter(e => e.m === FEAT_VERSION);
+  }
+  return empreintes;
+}
 async function ajouterEmpreinte(e) { await put('empreintes', e); const l = await lesEmpreintes(); const i = l.findIndex(x => x.id === e.id); if (i >= 0) l[i] = e; else l.push(e); }
 async function retirerEmpreinte(id) { await del('empreintes', id); empreintes = (await lesEmpreintes()).filter(x => x.id !== id); }
 // k plus proches voisins (similarité cosinus) → {espece, confiance}
@@ -526,7 +642,7 @@ async function apprendreDePrise(p, dataUrl) {
     if (!dataUrl || !ESPECES_IA.some(e => norm(e) === norm(p.espece))) { if ((await lesEmpreintes()).some(x => x.id === id)) await retirerEmpreinte(id); return; }
     const exist = (await lesEmpreintes()).find(x => x.id === id);
     if (exist) { if (exist.espece !== p.espece) await ajouterEmpreinte({...exist, espece: ESPECES_IA.find(e => norm(e) === norm(p.espece))}); return; }
-    await ajouterEmpreinte({id, espece: ESPECES_IA.find(e => norm(e) === norm(p.espece)), v: await empreinteDe(dataUrl), source: 'prise'});
+    await ajouterEmpreinte({id, espece: ESPECES_IA.find(e => norm(e) === norm(p.espece)), v: await empreinteDe(dataUrl), source: 'prise', m: FEAT_VERSION});
   } catch (e) { toast("🤖 L'IA n'a pas pu apprendre cette prise : " + (e.message || e), 8000); return false; }
   return true;
 }
@@ -546,18 +662,17 @@ async function rattraperPrises() {
   if ($('#iaCompte')) $('#iaCompte').innerHTML = await iaResume();
 }
 async function entrainer(espece, files) {
-  toast('Chargement du modèle de reconnaissance (la première fois peut prendre un moment)…', 15000);
-  try { await chargerIA(); } catch (e) { return toast('Impossible de charger le modèle de reconnaissance (connexion ?) : ' + e.message, 10000); }
-  let ok = 0;
+  let ok = 0, ko = 0, raison = '';
   for (let i = 0; i < files.length; i++) {
     toast(`Apprentissage ${espece} : ${i + 1}/${files.length}…`, 15000);
-    try { const d = await reduire(files[i], 448); await ajouterEmpreinte({id: 'ent_' + uid(), espece, v: await empreinteDe(d), source: 'entrainement'}); ok++; }
-    catch (e) { /* photo illisible : on passe */ }
+    try { const d = await reduire(files[i], 448); await ajouterEmpreinte({id: 'ent_' + uid(), espece, v: await empreinteDe(d), source: 'entrainement', m: FEAT_VERSION}); ok++; }
+    catch (e) { ko++; raison = raison || (e && e.message) || String(e); }
   }
   const total = (await lesEmpreintes()).filter(x => x.espece === espece).length;
-  toast(`✅ ${ok} photo(s) de ${espece} apprise(s) — l'IA connaît maintenant ${total} photo(s) de ${espece}`, 6000);
-  if ($('#iaCompte')) $('#iaCompte').innerHTML = await iaResume();
+  toast(`✅ ${ok} photo(s) de ${espece} apprise(s) — l'IA connaît maintenant ${total} photo(s) de ${espece}` + (ko ? `\n❌ ${ko} photo(s) illisible(s) : ${raison}` : ''), ko ? 10000 : 6000);
+  majIA();
 }
+async function majIA() { if ($('#iaCompte')) $('#iaCompte').innerHTML = await iaResume(); }
 async function iaResume() {
   const l = await lesEmpreintes();
   document.querySelectorAll('[data-ia]').forEach(b => {
@@ -681,7 +796,7 @@ async function formPrise(s, p, nouveau, fini, rang = '') {
   const choisirChip = esp => { const b = f.querySelector(`.chip[data-esp="${esp}"]`); if (!b) return; f.querySelectorAll('.chip').forEach(x => x.classList.toggle('on', x === b)); champEsp.value = esp; champEsp.style.display = 'none'; };
   if (nouveau && photo) reconnaitre(photo).then(r => {
     const info = $('#iaInfo'); if (!info || !document.body.contains(f)) return;
-    if (!r) { info.textContent = '🤖 Reconnaissance pas encore entraînée (Carnet → Reconnaissance des poissons).'; return; }
+    if (!r) { info.textContent = '🤖 Reconnaissance pas encore entraînée (⚙️ Réglages → Reconnaissance).'; return; }
     const pct = Math.round(r.confiance * 100);
     if (r.confiance >= 0.6) { info.textContent = `🤖 ${r.espece} ? (${pct} %)`; if (!toucheEspece) choisirChip(r.espece); }
     else info.textContent = `🤖 Pas sûr (${r.espece} ${pct} %) : ${ESPECE_DEFAUT} par défaut.`;
@@ -849,40 +964,69 @@ async function bredouille() {
 /* ================= Carnet + sauvegarde ================= */
 function carnet() {
   const tri = [...sorties].sort((a, b) => new Date(b.debut) - new Date(a.debut));
-  const nbP = sorties.reduce((n, s) => n + s.prises.length, 0), nbB = sorties.filter(s => !s.prises.length).length;
-  ouvrir(`<h2>Carnet</h2>
-    <p class="petit">${sorties.length} sortie(s) · ${nbP} prise(s) · ${nbB} bredouille(s)</p>
+  const nbP = sorties.reduce((n, s) => n + s.prises.reduce((m, p) => m + nb(p), 0), 0), nbB = sorties.filter(s => !s.prises.length).length;
+  const parEsp = {}; sorties.forEach(s => s.prises.forEach(p => { const e = p.espece || '?'; parEsp[e] = (parEsp[e] || 0) + nb(p); }));
+  ouvrir(`<h2>📋 Carnet de pêche</h2>
+    <p class="petit">${sorties.length} sortie(s) · ${nbP} poisson(s)${nbB ? ' · ' + nbB + ' bredouille(s)' : ''}<br>${
+      Object.entries(parEsp).sort((a, b) => b[1] - a[1]).map(([e, n]) => `<span style="color:${couleur(e)}">●</span> ${esc(e)} ${n}`).join(' · ')}</p>
     ${tri.map(s => `<div class="item" data-s="${s.id}"><b>${fmtJour(s.debut)}</b>${s.lieu ? ' – ' + esc(s.lieu) : ''}${s.auteur ? ' <span class="petit">(' + esc(s.auteur) + ')</span>' : ''}<br>
       <span class="petit">${s.prises.length ? s.prises.map(p => esc(p.espece || '?') + nbTxt(p) + (p.taille ? ' ' + esc(p.taille) + ' cm' : '')).join(', ') : 'Bredouille'}${
-      s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' nds' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant.</p>'}
-    <h3>🤖 Reconnaissance des poissons</h3>
-    <p class="petit">Photos apprises par l'IA :<br><span id="iaCompte">…</span></p>
-    <p class="petit">Sélectionne d'un coup plusieurs photos d'une même espèce (idéalement 20 à 30, variées : dans la main, sur le pont, à l'épuisette…). Seule une « empreinte » légère est gardée, pas la photo, et aucune prise n'est créée.</p>
-    <div class="chips">${ESPECES_IA.map(e => `<button type="button" class="chip" data-ia="${e}" style="--c:${couleur(e)}">+ ${e}</button>`).join('')}</div>
-    <p class="petit">Version ${VERSION}</p>
-    <h3>Sauvegarde</h3>
-    <p class="petit">Tes données restent uniquement sur ce téléphone. Exporte ton carnet de temps en temps (un fichier avec les photos) pour ne rien perdre.</p>
-    <label>Ton prénom (pour savoir qui a pris quoi dans les données partagées)</label>
-    <input id="nomPecheur" value="${esc(pecheur())}" placeholder="ex : Pierric">
-    <div class="ligne"><button id="expLeger">📤 Partager mes données (sans photos)</button></div>
-    <h3>🗺️ Carte marine hors ligne</h3>
-    <p class="petit" id="carteEtat">Télécharge la carte une fois (en Wi-Fi) pour l'avoir en mer sans réseau.</p>
-    <div class="ligne"><button class="sec" id="dlCarte">⬇️ Télécharger la carte marine</button></div>
-    <div class="ligne"><button class="sec" id="expGPX">📍 Exporter mes prises en GPX (Navionics, C-Map…)</button></div>
-    <div class="ligne"><button class="sec" id="exp">Sauvegarde complète</button><button class="sec" id="imp">📥 Importer</button></div>
-    <p class="petit">Pour combiner deux téléphones : chacun touche « Partager », envoie le fichier à l'autre (AirDrop, WhatsApp…), et l'autre touche « Importer ». Les sorties déjà présentes ne sont pas dupliquées.</p>
+      s.meteo && s.meteo.vent != null ? ' · vent ' + esc(s.meteo.dir || '') + ' ' + esc(s.meteo.vent) + ' nds' : ''}</span></div>`).join('') || '<p class="petit">Rien pour l\'instant : touche « 🎣 Prise » pour commencer.</p>'}
     <div class="ligne"><button class="sec" id="annuler">Fermer</button></div>`);
   document.querySelectorAll('[data-s]').forEach(el => el.onclick = () => {
     const s = sorties.find(x => x.id === el.dataset.s); map.setView([s.lat, s.lng], 14); formSortie(s, false);
   });
-  iaResume().then(h => { if ($('#iaCompte')) $('#iaCompte').innerHTML = h; });
-  rattraperPrises();
+}
+
+/* ================= Réglages : carte marine, reconnaissance, partage ================= */
+function reglages(section) {
+  ouvrir(`<h2>⚙️ Réglages</h2>
+    <details class="reg" data-sec="carte" ${section === 'carte' ? 'open' : ''}><summary>🗺️ Carte marine</summary><div>
+      <label>Fond blanc à partir de <b id="vBlanc">${String(REG.blanc).replace('.', ',')} m</b> (petits fonds en bleu)</label>
+      <input type="range" id="rBlanc" min="2" max="20" step="0.5" value="${REG.blanc}" style="padding:0">
+      <label class="interrupteur">✚ Têtes de roche (rouge) <input type="checkbox" id="rRoches" ${REG.roches ? 'checked' : ''}></label>
+      <label class="interrupteur">⚓ Épaves et obstructions <input type="checkbox" id="rEpaves" ${REG.epaves ? 'checked' : ''}></label>
+      <p class="petit">Touche la mer sur la carte pour lire la profondeur, ou une croix pour le détail d'une roche ou d'une épave.</p>
+      <p class="petit" id="carteEtat">Télécharge la carte une fois (en Wi-Fi) pour l'avoir en mer sans réseau.</p>
+      <div class="ligne"><button class="sec" id="dlCarte">⬇️ Télécharger la carte marine</button></div>
+    </div></details>
+    <details class="reg" data-sec="ia" ${section === 'ia' ? 'open' : ''}><summary>🤖 Reconnaissance des poissons</summary><div>
+      <p class="petit">Photos apprises :<br><span id="iaCompte">…</span></p>
+      <p class="petit">Touche une espèce puis sélectionne d'un coup plusieurs photos de cette espèce (idéalement 20 à 30, variées). Seule une « empreinte » légère est gardée, aucune prise n'est créée. Les prises enregistrées avec une photo sont apprises automatiquement.</p>
+      <div class="chips">${ESPECES_IA.map(e => `<button type="button" class="chip" data-ia="${e}" style="--c:${couleur(e)}">+ ${e}</button>`).join('')}</div>
+      <div class="ligne"><button class="sec" id="iaTest">🔍 Tester sur une photo</button></div>
+      <div class="ligne"><button class="sec" id="iaRaz">Effacer l'apprentissage</button></div>
+    </div></details>
+    <details class="reg" data-sec="partage" ${section === 'partage' ? 'open' : ''}><summary>👥 Partage et sauvegarde</summary><div>
+      <label>Ton prénom (pour savoir qui a pris quoi dans les données partagées)</label>
+      <input id="nomPecheur" value="${esc(pecheur())}" placeholder="ex : Pierric">
+      <div class="ligne"><button id="expLeger">📤 Partager mes données (sans photos)</button></div>
+      <div class="ligne"><button class="sec" id="imp">📥 Importer des données</button></div>
+      <p class="petit">Pour combiner deux téléphones : chacun touche « Partager », envoie le fichier à l'autre, et l'autre touche « Importer ». Rien n'est dupliqué.</p>
+      <div class="ligne"><button class="sec" id="exp">💾 Sauvegarde complète (avec photos)</button></div>
+      <div class="ligne"><button class="sec" id="expGPX">📍 Exporter mes prises en GPX (Navionics, C-Map…)</button></div>
+    </div></details>
+    <p class="petit" style="margin-top:14px">Version ${VERSION} · Profondeurs : Shom (Litto3D, MNT façade Atlantique) — ne pas utiliser pour la navigation.</p>
+    <div class="ligne"><button class="sec" id="annuler">Fermer</button></div>`);
+  // carte
+  let minuteur;
+  $('#rBlanc').oninput = e => { REG.blanc = Number(e.target.value); $('#vBlanc').textContent = String(REG.blanc).replace('.', ',') + ' m'; sauverReg(); clearTimeout(minuteur); minuteur = setTimeout(recolorer, 250); };
+  $('#rRoches').onchange = e => { REG.roches = e.target.checked; sauverReg(); if (vecto) vecto.redraw(); };
+  $('#rEpaves').onchange = e => { REG.epaves = e.target.checked; sauverReg(); if (vecto) vecto.redraw(); };
+  $('#dlCarte').onclick = telechargerCarte; etatCarte();
+  // IA
+  majIA(); rattraperPrises();
   document.querySelectorAll('[data-ia]').forEach(b => b.onclick = () => { iaCible = b.dataset.ia; $('#fichierIA').value = ''; $('#fichierIA').click(); });
+  $('#iaTest').onclick = () => { iaCible = '?test'; $('#fichierIA').value = ''; $('#fichierIA').click(); };
+  $('#iaRaz').onclick = async () => {
+    if (!confirm("Effacer tout ce que l'IA a appris ?")) return;
+    for (const e of await lesEmpreintes()) await del('empreintes', e.id);
+    empreintes = []; majIA(); toast('Apprentissage effacé');
+  };
+  // partage
   $('#exp').onclick = () => exporter(true);
   $('#expLeger').onclick = () => exporter(false);
   $('#expGPX').onclick = exporterGPX;
-  $('#dlCarte').onclick = telechargerCarte;
-  etatCarte();
   $('#nomPecheur').onchange = e => { try { localStorage.setItem('pecheur', e.target.value.trim()); } catch (err) {} toast('Prénom enregistré'); };
   $('#imp').onclick = () => { $('#fichierJson').value = ''; $('#fichierJson').click(); };
 }
@@ -1088,7 +1232,7 @@ async function completerMeteo() {
 /* ================= Carte marine hors ligne ================= */
 async function etatCarte() {
   try {
-    const c = await caches.open('carte-v1'); const n = (await c.keys()).length;
+    const c = await caches.open('carte-v2'); const n = (await c.keys()).length;
     if ($('#carteEtat') && n) $('#carteEtat').textContent = `${n} morceaux de carte enregistrés sur le téléphone.`;
   } catch (e) {}
 }
@@ -1096,7 +1240,7 @@ async function telechargerCarte() {
   const b = $('#dlCarte'); b.disabled = true;
   try {
     const liste = await (await fetch('carte/liste.json', {cache: 'no-store'})).json();
-    const c = await caches.open('carte-v1');
+    const c = await caches.open('carte-v2');
     const voulus = new Set(liste.map(t => t + '.png'));
     for (const r of await c.keys()) if (!voulus.has(new URL(r.url).pathname.split('/carte/')[1])) await c.delete(r);   // anciens morceaux
     const deja = new Set((await c.keys()).map(r => new URL(r.url).pathname.split('/carte/')[1]));
@@ -1162,9 +1306,17 @@ function priseSansPhoto(lat, lng, heure, src) {
   formPrise(s, p, true);
 }
 $('#bCarnet').onclick = carnet;
+$('#bReglages').onclick = () => reglages();
 $('#bPars').onclick = jePars;
 let iaCible = null;
-$('#fichierIA').onchange = e => { const fs = [...(e.target.files || [])]; if (fs.length && iaCible) entrainer(iaCible, fs); };
+$('#fichierIA').onchange = async e => {
+  const fs = [...(e.target.files || [])]; if (!fs.length || !iaCible) return;
+  if (iaCible !== '?test') return entrainer(iaCible, fs);
+  try {   // test : que dit l'IA de cette photo ?
+    const r = await reconnaitre(await reduire(fs[0], 448));
+    toast(r ? `🤖 ${r.espece} (${Math.round(r.confiance * 100)} %)${r.confiance < .6 ? ' : pas sûr, le bar serait gardé par défaut' : ''}` : "🤖 Apprends-lui d'abord au moins 2 espèces", 7000);
+  } catch (err) { toast('🤖 Erreur : ' + (err.message || err), 8000); }
+};
 $('#fichier').onchange = e => {
   const fs = [...(e.target.files || [])]; const c = cible; cible = null;
   if (!fs.length) return toast("Aucune photo reçue par l'appli.", 6000);
