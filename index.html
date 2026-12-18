@@ -86,7 +86,7 @@ label.btnFichier{flex:1;display:block;text-align:center;border-radius:12px;paddi
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '4.3';
+const VERSION = '4.4';
 const nb = p => Math.max(1, Math.min(10, Number(p && p.nombre) || 1));   // nombre de poissons d'une prise (1 à 10)
 const nbTxt = p => nb(p) > 1 ? ` ×${nb(p) === 10 ? '10+' : nb(p)}` : '';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
@@ -1012,8 +1012,8 @@ function reglages(section) {
     <details class="reg" data-sec="ia" ${section === 'ia' ? 'open' : ''}><summary>🤖 Reconnaissance des poissons</summary><div>
       <p class="petit">Photos apprises :<br><span id="iaCompte">…</span></p>
       <p class="petit">Touche une espèce puis sélectionne d'un coup plusieurs photos de cette espèce (idéalement 20 à 30, variées). Seule une « empreinte » légère est gardée, aucune prise n'est créée. Les prises enregistrées avec une photo sont apprises automatiquement.</p>
-      <div class="chips">${ESPECES_IA.map(e => `<label class="chip" data-ia="${e}" style="--c:${couleur(e)}"><span class="iaTxt">+ ${e}</span><input type="file" accept="image/*" multiple class="iaInp" data-esp="${e}"></label>`).join('')}</div>
-      <div class="ligne"><label class="btnFichier">🔍 Tester sur une photo<input type="file" accept="image/*" class="iaInp" data-esp="?test"></label></div>
+      <div class="chips">${ESPECES_IA.map(e => `<label class="chip" data-ia="${e}" style="--c:${couleur(e)}"><span class="iaTxt">+ ${e}</span><input type="file" accept="image/jpeg,image/png,image/heic,image/heif,image/webp" multiple class="iaInp" data-esp="${e}"></label>`).join('')}</div>
+      <div class="ligne"><label class="btnFichier">🔍 Tester sur une photo<input type="file" accept="image/jpeg,image/png,image/heic,image/heif,image/webp" class="iaInp" data-esp="?test"></label></div>
       <details style="margin-top:10px"><summary class="petit">Journal (si l'ajout de photos ne marche pas, fais une capture de ceci)</summary><div id="iaJournal"></div></details>
       <div class="ligne"><button class="sec" id="iaRaz">Effacer l'apprentissage</button></div>
     </div></details>
@@ -1042,7 +1042,7 @@ function reglages(section) {
   document.querySelectorAll('.iaInp').forEach(inp => {
     const esp = inp.dataset.esp;
     inp.addEventListener('click', () => { journalIA(`ouverture du sélecteur (${esp === '?test' ? 'test' : esp})`); try { sessionStorage.setItem('iaEnAttente', JSON.stringify({cible: esp, t: Date.now()})); } catch (e) {} });
-    inp.addEventListener('cancel', () => { journalIA('sélection annulée'); try { sessionStorage.removeItem('iaEnAttente'); } catch (e) {} });
+    inp.addEventListener('cancel', () => { journalIA('sélection annulée (aucune photo rendue par l\'iPhone)'); toast("L'iPhone n'a rendu aucune photo. Voir le conseil dans le journal.", 7000); try { sessionStorage.removeItem('iaEnAttente'); } catch (e) {} });
     inp.addEventListener('change', () => {
       try { sessionStorage.removeItem('iaEnAttente'); } catch (e) {}
       const fs = [...(inp.files || [])];
