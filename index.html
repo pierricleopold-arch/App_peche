@@ -53,7 +53,7 @@ a{color:var(--bleu)}
 .reg summary::after{content:'›';float:right;transition:transform .2s;font-size:20px;line-height:16px}
 .reg[open] summary::after{transform:rotate(90deg)}
 .reg > div{padding-bottom:12px}
-.interrupteur{display:flex;align-items:center;justify-content:space-between;margin:10px 0;font-size:15px}
+.interrupteur{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:10px 0;font-size:15px}
 .interrupteur input{width:auto;transform:scale(1.3)}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
 .chip{background:#fff;color:#1b2733;border:2px solid var(--c);padding:9px 13px;font-weight:600}
@@ -82,7 +82,7 @@ a{color:var(--bleu)}
 <datalist id="especes"></datalist>
 
 <script>
-const VERSION = '4.0';
+const VERSION = '4.1';
 const nb = p => Math.max(1, Math.min(10, Number(p && p.nombre) || 1));   // nombre de poissons d'une prise (1 à 10)
 const nbTxt = p => nb(p) > 1 ? ` ×${nb(p) === 10 ? '10+' : nb(p)}` : '';
 const pecheur = () => { try { return localStorage.getItem('pecheur') || ''; } catch (e) { return ''; } };
@@ -237,21 +237,23 @@ const carteMarine = L.layerGroup([
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, opacity: 0.5, attribution: '© OpenStreetMap'}),
   L.tileLayer('carte/n/{z}/{x}/{y}.png', {minZoom: 9, maxNativeZoom: 12, maxZoom: 19, bounds: CARTE_BOUNDS, errorTileUrl: VIDE}),
   L.tileLayer('carte/n/{z}/{x}/{y}.png', {minZoom: 13, maxNativeZoom: 13, maxZoom: 20, bounds: CARTE_BOUNDS, errorTileUrl: VIDE,
-    attribution: 'Profondeurs : Shom (MNT façade Atlantique, Litto3D) — ne pas utiliser pour la navigation'}),
+    attribution: 'Profondeurs et roches : Shom (MNT façade Atlantique, Litto3D, cartes S-57 Iroise) — ne pas utiliser pour la navigation'}),
 ]);
 
 /* ===== Carte marine vectorielle : à partir du zoom 14, l'appli reçoit les PROFONDEURS
    (zoom 14 : une tous les ~3 m partout ; zoom 16 : une tous les ~0,8 m sur la bande côtière, relevés au mètre).
    Chaque tuile est préparée UNE fois en arrière-plan (« worker ») : image des couleurs + lignes de sonde par blocs.
    Zoomer ou déplacer la carte ne fait que réafficher ce qui est prêt. ===== */
-const DEM_N = 512, BLOC = 64, NB = DEM_N / BLOC;
+const DEM_N = 512, DEM_P = DEM_N + 1, BLOC = 64, NB = DEM_N / BLOC;   // 512 mailles, 513 points : le bord est partagé avec la tuile voisine
 const TERRE_D = -12;   // la terre est codée comme une « profondeur » de -12 m : la côte s'interpole proprement
 const DEM_LUT = new Float32Array(256);
 for (let v = 0; v < 256; v++) DEM_LUT[v] = v === 0 ? TERRE_D : (v <= 200 ? v / 4 - 10 : 40 + (v - 200));   // voir tuiles2.py
 const NIV_MAJ = [0, 5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90];
-const NIV_MIN = [1, 2, 3, 4, 6, 7, 8, 9, 12, 14, 16, 18, 22, 24, 26, 28, 35, 45];
+// une ligne par mètre jusqu'à 30 m (comme Navionics), puis tous les 5 m ; demi-mètres dans les petits fonds
+const NIV_MIN = [1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 24, 26, 27, 28, 29, 35, 45];
+const NIV_DEMI = [0.5, 1.5, 2.5, 3.5, 4.5];
 // Réglages de la carte (Réglages → Carte marine)
-const REG_DEF = {blanc: 5, roches: true, epaves: true};
+const REG_DEF = {blanc: 5, roches: true, detectees: false, epaves: true, demi: true};
 let REG = Object.assign({}, REG_DEF);
 try { Object.assign(REG, JSON.parse(localStorage.getItem('reglagesCarte') || '{}')); } catch (e) {}
 const sauverReg = () => { try { localStorage.setItem('reglagesCarte', JSON.stringify(REG)); } catch (e) {} };
@@ -259,10 +261,10 @@ const sauverReg = () => { try { localStorage.setItem('reglagesCarte', JSON.strin
 const PALETTE = {terre: [248, 232, 140], estran: [153, 204, 0], fonce: [40, 120, 210], clair: [200, 228, 250], blanc: [255, 255, 255]};
 
 const WORKER_SRC = `
-const N=${DEM_N}, BLOC=${BLOC}, NB=${NB};
+const N=${DEM_P}, BLOC=${BLOC}, NB=${NB};
 const LUT=new Float32Array(256); for(let v=0;v<256;v++) LUT[v]= v===0 ? ${TERRE_D} : (v<=200 ? v/4-10 : 40+(v-200));
 const P=${JSON.stringify(PALETTE)};
-const MAJ=${JSON.stringify(NIV_MAJ)}, MIN=${JSON.stringify(NIV_MIN)};
+const MAJ=${JSON.stringify(NIV_MAJ)}, MIN=${JSON.stringify(NIV_MIN)}, DEMI=${JSON.stringify(NIV_DEMI)};
 function palette(blanc){
   const C=new Uint8Array(256*3);
   for(let v=0;v<256;v++){ const d=LUT[v]; let c;
@@ -275,27 +277,31 @@ onmessage=e=>{
   const {id,octets,blanc,lignes}=e.data, COUL=palette(blanc), rgba=new Uint8ClampedArray(N*N*4);
   for(let i=0;i<N*N;i++){ const v=octets[i]; rgba[i*4]=COUL[v*3]; rgba[i*4+1]=COUL[v*3+1]; rgba[i*4+2]=COUL[v*3+2]; rgba[i*4+3]=255; }
   if(!lignes){ postMessage({id,rgba,octets},[rgba.buffer,octets.buffer]); return; }
-  const D=new Float32Array(N*N); for(let i=0;i<N*N;i++) D[i]=LUT[octets[i]];
-  const blocs=[]; for(let b=0;b<NB*NB;b++) blocs.push([[],[],[]]);
+  const D0=new Float32Array(N*N); for(let i=0;i<N*N;i++) D0[i]=LUT[octets[i]];
+  // léger flou 3×3 : enlève les « marches » dues à l'arrondi au quart de mètre (lignes bien rondes)
+  const D=new Float32Array(N*N), T=new Float32Array(N*N);
+  for(let r=0;r<N;r++){ const o=r*N; for(let c=0;c<N;c++){ T[o+c]=(c===0||c===N-1)?D0[o+c]:(D0[o+c-1]+2*D0[o+c]+D0[o+c+1])/4; } }
+  for(let r=0;r<N;r++){ const u=Math.max(r-1,0)*N, o=r*N, w=Math.min(r+1,N-1)*N; for(let c=0;c<N;c++) D[o+c]=(r===0||r===N-1||c===0||c===N-1)?D0[o+c]:(T[u+c]+2*T[o+c]+T[w+c])/4; }   // bords inchangés : raccord exact
+  const blocs=[]; for(let b=0;b<NB*NB;b++) blocs.push([[],[],[],[]]);
   const etiq=[];
-  const tous=MAJ.map(L=>[L,true]).concat(MIN.map(L=>[L,false]));
+  const tous=MAJ.map(L=>[L,1]).concat(MIN.map(L=>[L,2]),DEMI.map(L=>[L,3]));
   for(let r=0;r<N-1;r++) for(let c=0;c<N-1;c++){
     const i=r*N+c, a=D[i], b=D[i+1], cc=D[i+N+1], d=D[i+N];
     let mn=a,mx=a; if(b<mn)mn=b; if(b>mx)mx=b; if(cc<mn)mn=cc; if(cc>mx)mx=cc; if(d<mn)mn=d; if(d>mx)mx=d;
     if(mx-mn<1e-6) continue;
     const blk=blocs[((r/BLOC)|0)*NB+((c/BLOC)|0)];
-    const lv=(mn<-10.5&&mx>-10.5)?[[-10.5,true]]:[];
-    for(const t of tous){ if(t[0]>mn && t[0]<=mx) lv.push(t); }
-    for(const [L,maj] of lv){
+    const lv=(mn<-10.47&&mx>-10.47)?[[-10.5,0]]:[];
+    for(const t of tous){ if(t[0]+0.03>mn && t[0]+0.03<=mx) lv.push(t); }
+    for(const [L0,maj] of lv){ const L=L0+0.03;   // décalage de 3 cm : pas de ligne en pointillés sur un fond parfaitement plat
       const p=[];
       if((a<L)!==(b<L)) p.push(c+(L-a)/(b-a), r);
       if((b<L)!==(cc<L)) p.push(c+1, r+(L-b)/(cc-b));
       if((d<L)!==(cc<L)) p.push(c+(L-d)/(cc-d), r+1);
       if((a<L)!==(d<L)) p.push(c, r+(L-a)/(d-a));
       if(p.length<4) continue;
-      const cl=(L<=0)?0:maj?1:2, s=blk[cl];
+      const cl=(L0<=0)?0:maj, s=blk[cl];
       s.push(p[0],p[1],p[2],p[3]); if(p.length===8) s.push(p[4],p[5],p[6],p[7]);
-      if(maj && L>0 && (r%BLOC===BLOC/2)) etiq.push(p[0],p[1],L);
+      if(maj===1 && L0>0 && (r%BLOC===BLOC/2)) etiq.push(p[0],p[1],L0);
     }
   }
   const out=blocs.map(k=>k.map(s=>new Float32Array(s)));
@@ -308,8 +314,7 @@ const attentes = new Map();
 if (travailleur) travailleur.onmessage = e => { const f = attentes.get(e.data.id); attentes.delete(e.data.id); if (f) f(e.data); };
 
 // Index des tuiles au mètre disponibles (évite de demander des fichiers absents)
-let DEM16 = new Set();
-fetch('carte/dem16.json').then(r => r.ok ? r.json() : []).then(l => { DEM16 = new Set(l); if (vecto) vecto.redraw(); }).catch(() => {});
+const DEM16 = new Set();   // (v4.1) les tuiles au mètre ont été remplacées par des tuiles lissées façon Navionics
 
 const demCache = new Map();   // "z/x/y" → Promise<{octets, image, chemins, etiq} | null>
 function chargerDem(z, x, y) {
@@ -320,12 +325,12 @@ function chargerDem(z, x, y) {
       const r = await fetch(`carte/dem/${z}/${x}/${y}.png`);
       if (!r.ok) return null;
       const bmp = await createImageBitmap(await r.blob());
-      const c = document.createElement('canvas'); c.width = c.height = DEM_N;
+      const c = document.createElement('canvas'); c.width = c.height = DEM_P;
       const g = c.getContext('2d', {willReadFrequently: true}); g.drawImage(bmp, 0, 0);
-      const px = g.getImageData(0, 0, DEM_N, DEM_N).data, octets = new Uint8Array(DEM_N * DEM_N);
+      const px = g.getImageData(0, 0, DEM_P, DEM_P).data, octets = new Uint8Array(DEM_P * DEM_P);
       for (let i = 0; i < octets.length; i++) octets[i] = px[i * 4];
       const res = await new Promise(ok => { attentes.set(k, ok); travailleur.postMessage({id: k, octets, blanc: REG.blanc, lignes: true}, [octets.buffer]); });
-      const image = await createImageBitmap(new ImageData(res.rgba, DEM_N, DEM_N));
+      const image = await createImageBitmap(new ImageData(res.rgba, DEM_P, DEM_P));
       const chemins = res.blocs.map(cls => cls.map(s => {
         if (!s.length) return null;
         const p = new Path2D();
@@ -345,43 +350,47 @@ async function recolorer() {
     const Z = await p; if (!Z) continue;
     const copie = Z.octets.slice();
     const res = await new Promise(ok => { attentes.set(k + '#c', ok); travailleur.postMessage({id: k + '#c', octets: copie, blanc: REG.blanc, lignes: false}, [copie.buffer]); });
-    Z.image = await createImageBitmap(new ImageData(res.rgba, DEM_N, DEM_N));
+    Z.image = await createImageBitmap(new ImageData(res.rgba, DEM_P, DEM_P));
   }
   if (vecto) vecto.redraw();
 }
 function lireOctets(O, u, v) {
-  u = Math.min(Math.max(u, 0), DEM_N - 1.001); v = Math.min(Math.max(v, 0), DEM_N - 1.001);
-  const c = Math.floor(u), r = Math.floor(v), fu = u - c, fv = v - r, i = r * DEM_N + c;
-  const a = DEM_LUT[O[i]], b = DEM_LUT[O[i + 1]], cc = DEM_LUT[O[i + DEM_N + 1]], d = DEM_LUT[O[i + DEM_N]];
+  u = Math.min(Math.max(u, 0), DEM_N - .001); v = Math.min(Math.max(v, 0), DEM_N - .001);
+  const c = Math.floor(u), r = Math.floor(v), fu = u - c, fv = v - r, i = r * DEM_P + c;
+  const a = DEM_LUT[O[i]], b = DEM_LUT[O[i + 1]], cc = DEM_LUT[O[i + DEM_P + 1]], d = DEM_LUT[O[i + DEM_P]];
   return a * (1 - fu) * (1 - fv) + b * fu * (1 - fv) + cc * fu * fv + d * (1 - fu) * fv;
 }
 
 // ---- Têtes de roche (détectées dans les relevés) et épaves / obstructions (SHOM)
 let DANGERS = new Map();   // clé tuile z14 "x/y" → [[lon, lat, prof, type, texte], …]
 const cleZ14 = (lon, lat) => { const p = map.project([lat, lon], 14); return Math.floor(p.x / 256) + '/' + Math.floor(p.y / 256); };
-Promise.all(['carte/roches.json', 'carte/epaves.json'].map(u => fetch(u).then(r => r.ok ? r.json() : []).catch(() => [])))
-  .then(([roches, epaves]) => {
+const NIVEAU_EAU = {1: 'en partie émergée', 2: 'toujours émergée', 3: 'toujours couverte', 4: 'couvre et découvre', 5: 'à fleur d\'eau', 6: 'sujette à inondation', 7: 'flottante'};
+Promise.all(['carte/roches_shom.json', 'carte/roches.json', 'carte/epaves.json'].map(u => fetch(u).then(r => r.ok ? r.json() : []).catch(() => [])))
+  .then(([officielles, detectees, epaves]) => {
     const M = new Map();
     const ajout = (o) => { const k = cleZ14(o[0], o[1]); if (!M.has(k)) M.set(k, []); M.get(k).push(o); };
-    roches.forEach(([lo, la, d]) => ajout([lo, la, d, 'R', '']));
+    officielles.forEach(([lo, la, d, w]) => ajout([lo, la, d, 'R', NIVEAU_EAU[w] || '']));
+    detectees.forEach(([lo, la, d]) => ajout([lo, la, d, 'D', '']));
     epaves.forEach(([lo, la, d, t, txt]) => ajout([lo, la, d, t, txt]));
     DANGERS = M; if (vecto) vecto.redraw();
   });
+const dangerVisible = typ => typ === 'R' ? REG.roches : typ === 'D' ? REG.detectees : REG.epaves;
 function dessinerDangers(g, z, x, y, dpr) {
-  if (!REG.roches && !REG.epaves) return;
+  if (!REG.roches && !REG.detectees && !REG.epaves) return;
   const s = 2 ** (z - 14), k14 = Math.floor(x / s) + '/' + Math.floor(y / s), L = DANGERS.get(k14);
   if (!L) return;
   const t = 6 * dpr;
   for (const [lo, la, d, typ] of L) {
-    if (typ === 'R' ? !REG.roches : !REG.epaves) continue;
+    if (!dangerVisible(typ)) continue;
     const p = map.project([la, lo], z), px = (p.x - x * 256) * dpr, py = (p.y - y * 256) * dpr;
     if (px < -t || py < -t || px > 256 * dpr + t || py > 256 * dpr + t) continue;
     g.lineCap = 'round';
-    if (typ === 'R') {   // tête de roche : croix rouge (style des cartes marines)
+    if (typ === 'R' || typ === 'D') {   // tête de roche : croix rouge (officielle) ou orange (détectée)
+      const coul = typ === 'R' ? '#d10000' : '#ef6c00';
       g.strokeStyle = '#fff'; g.lineWidth = 3.4 * dpr;
       g.beginPath(); g.moveTo(px - t, py); g.lineTo(px + t, py); g.moveTo(px, py - t); g.lineTo(px, py + t); g.stroke();
-      g.strokeStyle = '#d10000'; g.lineWidth = 1.8 * dpr; g.stroke();
-      g.fillStyle = '#d10000';
+      g.strokeStyle = coul; g.lineWidth = 1.8 * dpr; g.stroke();
+      g.fillStyle = coul;
       for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) { g.beginPath(); g.arc(px + a * t * .55, py + b * t * .55, .9 * dpr, 0, 7); g.fill(); }
     } else {   // épave (E) ou obstruction (O) : symbole sombre
       g.strokeStyle = '#fff'; g.lineWidth = 3.4 * dpr;
@@ -392,16 +401,16 @@ function dessinerDangers(g, z, x, y, dpr) {
   }
 }
 
-const STYLE_TRAIT = [['rgb(0,0,0)', 1.3], ['rgb(15,15,15)', 1.0], ['rgba(0,0,0,.55)', .6]];
+const STYLE_TRAIT = [['rgb(0,0,0)', 1.3], ['rgb(10,10,10)', 1.05], ['rgba(0,0,0,.6)', .6], ['rgba(0,0,0,.35)', .45]];
 function dessinerTuile(cv, Z, u0, v0, span, z, coords) {
   const W = cv.width, k = W / span, g = cv.getContext('2d'), dpr = W / 256;
   g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
-  g.drawImage(Z.image, u0, v0, span, span, 0, 0, W, W);
-  g.save(); g.setTransform(k, 0, 0, k, -(u0 - .5) * k, -(v0 - .5) * k);
+  g.drawImage(Z.image, u0 + .5, v0 + .5, span, span, 0, 0, W, W);   // pixel i = point de grille i
+  g.save(); g.setTransform(k, 0, 0, k, -u0 * k, -v0 * k);
   const b0 = Math.max(0, Math.floor((u0 - 1) / BLOC)), b1 = Math.min(NB - 1, Math.floor((u0 + span + 1) / BLOC));
   const l0 = Math.max(0, Math.floor((v0 - 1) / BLOC)), l1 = Math.min(NB - 1, Math.floor((v0 + span + 1) / BLOC));
-  for (let cl = (z >= 15 ? 2 : 1); cl >= 0; cl--) {
-    g.strokeStyle = STYLE_TRAIT[cl][0]; g.lineWidth = STYLE_TRAIT[cl][1] * dpr / k;
+  for (let cl = (z >= 16 && REG.demi ? 3 : 2); cl >= 0; cl--) {
+    g.strokeStyle = STYLE_TRAIT[cl][0]; g.lineWidth = STYLE_TRAIT[cl][1] * (cl === 2 && z === 14 ? .8 : 1) * dpr / k;
     for (let r = l0; r <= l1; r++) for (let c = b0; c <= b1; c++) { const p = Z.chemins[r * NB + c][cl]; if (p) g.stroke(p); }
   }
   g.restore();
@@ -409,7 +418,7 @@ function dessinerTuile(cv, Z, u0, v0, span, z, coords) {
   g.lineJoin = 'round'; g.lineWidth = 3 * dpr; g.strokeStyle = 'rgba(255,255,255,.95)'; g.fillStyle = '#000';
   const E = Z.etiq, posees = [];
   for (let i = 0; i < E.length && posees.length < 6; i += 3) {
-    const x = (E[i] - u0 + .5) * k, y = (E[i + 1] - v0 + .5) * k;
+    const x = (E[i] - u0) * k, y = (E[i + 1] - v0) * k;
     if (x < W * .08 || x > W * .92 || y < W * .06 || y > W * .94) continue;
     if (posees.some(([a, b]) => Math.abs(a - x) < 46 * dpr && Math.abs(b - y) < 20 * dpr)) continue;
     g.strokeText(E[i + 2], x, y); g.fillText(E[i + 2], x, y); posees.push([x, y]);
@@ -448,11 +457,11 @@ async function profondeurEn(ll) {
   const k16 = Math.floor(p.x / 256) + '/' + Math.floor(p.y / 256);
   if (DEM16.has(k16)) {
     const x = Math.floor(p.x / 256), y = Math.floor(p.y / 256), Z = await chargerDem(16, x, y);
-    if (Z) return lireOctets(Z.octets, (p.x - x * 256) / 256 * DEM_N - .5, (p.y - y * 256) / 256 * DEM_N - .5);
+    if (Z) return lireOctets(Z.octets, (p.x - x * 256) / 256 * DEM_N, (p.y - y * 256) / 256 * DEM_N);
   }
   const x = Math.floor(q.x / 256), y = Math.floor(q.y / 256), Z = await chargerDem(14, x, y);
   if (!Z) return undefined;
-  return lireOctets(Z.octets, (q.x - x * 256) / 256 * DEM_N - .5, (q.y - y * 256) / 256 * DEM_N - .5);
+  return lireOctets(Z.octets, (q.x - x * 256) / 256 * DEM_N, (q.y - y * 256) / 256 * DEM_N);
 }
 const fmtM = v => v.toFixed(1).replace('.', ',');
 map.on('click', async e => {
@@ -461,7 +470,7 @@ map.on('click', async e => {
   const pc = map.latLngToContainerPoint(e.latlng), L0 = DANGERS.get(cleZ14(e.latlng.lng, e.latlng.lat)) || [];
   let proche = null, dmin = 22;
   for (const o of L0) {
-    if (o[3] === 'R' ? !REG.roches : !REG.epaves) continue;
+    if (!dangerVisible(o[3])) continue;
     const q = map.latLngToContainerPoint([o[1], o[0]]), dd = Math.hypot(q.x - pc.x, q.y - pc.y);
     if (dd < dmin) { dmin = dd; proche = o; }
   }
@@ -469,9 +478,9 @@ map.on('click', async e => {
   const maint = d => h == null ? '' : `<br>Maintenant : ${d + h > 0 ? '≈ <b>' + fmtM(d + h) + ' m d\'eau</b>' : '<b>découvert</b>'} <span class="petit">(marée de Brest)</span>`;
   if (proche) {
     const [lo, la, d, typ, txt] = proche;
-    const titre = typ === 'R' ? '✚ Tête de roche' : typ === 'E' ? '⚓ Épave' : '⚠️ Obstruction';
+    const titre = typ === 'R' ? '✚ Tête de roche' : typ === 'D' ? '✚ Roche probable' : typ === 'E' ? '⚓ Épave' : '⚠️ Obstruction';
     const prof = d == null ? 'profondeur inconnue' : d < 0 ? `découvre de ${fmtM(-d)} m` : `<b>${fmtM(d)} m</b> sous le zéro des cartes`;
-    L.popup({closeButton: false, maxWidth: 260}).setLatLng([la, lo]).setContent(`<b>${titre}</b><br>${prof}${d != null ? maint(d) : ''}${txt ? '<br><span class="petit">' + esc(txt) + '</span>' : ''}${typ === 'R' ? '<br><span class="petit">détectée dans les relevés laser du SHOM</span>' : '<br><span class="petit">source : SHOM</span>'}`).openOn(map);
+    L.popup({closeButton: false, maxWidth: 260}).setLatLng([la, lo]).setContent(`<b>${titre}</b><br>${prof}${d != null ? maint(d) : ''}${txt ? '<br><span class="petit">' + esc(txt) + '</span>' : ''}${typ === 'D' ? '<br><span class="petit">détectée automatiquement dans les relevés laser (position approximative)</span>' : typ === 'R' ? '<br><span class="petit">carte marine officielle du SHOM</span>' : '<br><span class="petit">source : SHOM</span>'}`).openOn(map);
     return;
   }
   const d = await profondeurEn(e.latlng);
@@ -497,6 +506,7 @@ const calques = {
   'Nature des fonds (roche, sable…)': shom('NDF_PYR-PNG_WLD_3857_WMTS', 13, 0.6),
   'Épaves (SHOM)': shom('EPAVES_PYR-PNG_WLD_3857_WMTS', 17),
   'Balisage (SHOM)': shom('BALISAGE_PYR_PNG_3857_WMTS', 17),
+  'OpenSeaMap (balises, roches signalées)': L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', {maxZoom: 19, maxNativeZoom: 18, attribution: '© OpenSeaMap'}),
 };
 // Se souvenir des calques choisis
 let calquesActifs = [];
@@ -984,7 +994,9 @@ function reglages(section) {
     <details class="reg" data-sec="carte" ${section === 'carte' ? 'open' : ''}><summary>🗺️ Carte marine</summary><div>
       <label>Fond blanc à partir de <b id="vBlanc">${String(REG.blanc).replace('.', ',')} m</b> (petits fonds en bleu)</label>
       <input type="range" id="rBlanc" min="2" max="20" step="0.5" value="${REG.blanc}" style="padding:0">
-      <label class="interrupteur">✚ Têtes de roche (rouge) <input type="checkbox" id="rRoches" ${REG.roches ? 'checked' : ''}></label>
+      <label class="interrupteur">📏 Lignes tous les 0,5 m dans les petits fonds (zoom fort) <input type="checkbox" id="rDemi" ${REG.demi ? 'checked' : ''}></label>
+      <label class="interrupteur"><span><span style="color:#d10000">✚</span> Têtes de roche officielles SHOM <span class="petit">(Chenal du Four, Molène, Ouessant)</span></span> <input type="checkbox" id="rRoches" ${REG.roches ? 'checked' : ''}></label>
+      <label class="interrupteur"><span><span style="color:#ef6c00">✚</span> Roches probables détectées <span class="petit">(position approximative)</span></span> <input type="checkbox" id="rDetect" ${REG.detectees ? 'checked' : ''}></label>
       <label class="interrupteur">⚓ Épaves et obstructions <input type="checkbox" id="rEpaves" ${REG.epaves ? 'checked' : ''}></label>
       <p class="petit">Touche la mer sur la carte pour lire la profondeur, ou une croix pour le détail d'une roche ou d'une épave.</p>
       <p class="petit" id="carteEtat">Télécharge la carte une fois (en Wi-Fi) pour l'avoir en mer sans réseau.</p>
@@ -1006,12 +1018,14 @@ function reglages(section) {
       <div class="ligne"><button class="sec" id="exp">💾 Sauvegarde complète (avec photos)</button></div>
       <div class="ligne"><button class="sec" id="expGPX">📍 Exporter mes prises en GPX (Navionics, C-Map…)</button></div>
     </div></details>
-    <p class="petit" style="margin-top:14px">Version ${VERSION} · Profondeurs : Shom (Litto3D, MNT façade Atlantique) — ne pas utiliser pour la navigation.</p>
+    <p class="petit" style="margin-top:14px">Version ${VERSION} · Profondeurs : Shom (Litto3D, MNT façade Atlantique), lissées façon Navionics · Têtes de roche : cartes marines vectorielles SHOM de l'Iroise (licence ouverte, 2013) — ne pas utiliser pour la navigation.</p>
     <div class="ligne"><button class="sec" id="annuler">Fermer</button></div>`);
   // carte
   let minuteur;
   $('#rBlanc').oninput = e => { REG.blanc = Number(e.target.value); $('#vBlanc').textContent = String(REG.blanc).replace('.', ',') + ' m'; sauverReg(); clearTimeout(minuteur); minuteur = setTimeout(recolorer, 250); };
   $('#rRoches').onchange = e => { REG.roches = e.target.checked; sauverReg(); if (vecto) vecto.redraw(); };
+  $('#rDetect').onchange = e => { REG.detectees = e.target.checked; sauverReg(); if (vecto) vecto.redraw(); };
+  $('#rDemi').onchange = e => { REG.demi = e.target.checked; sauverReg(); if (vecto) vecto.redraw(); };
   $('#rEpaves').onchange = e => { REG.epaves = e.target.checked; sauverReg(); if (vecto) vecto.redraw(); };
   $('#dlCarte').onclick = telechargerCarte; etatCarte();
   // IA
@@ -1232,7 +1246,7 @@ async function completerMeteo() {
 /* ================= Carte marine hors ligne ================= */
 async function etatCarte() {
   try {
-    const c = await caches.open('carte-v2'); const n = (await c.keys()).length;
+    const c = await caches.open('carte-v3'); const n = (await c.keys()).length;
     if ($('#carteEtat') && n) $('#carteEtat').textContent = `${n} morceaux de carte enregistrés sur le téléphone.`;
   } catch (e) {}
 }
@@ -1240,7 +1254,7 @@ async function telechargerCarte() {
   const b = $('#dlCarte'); b.disabled = true;
   try {
     const liste = await (await fetch('carte/liste.json', {cache: 'no-store'})).json();
-    const c = await caches.open('carte-v2');
+    const c = await caches.open('carte-v3');
     const voulus = new Set(liste.map(t => t + '.png'));
     for (const r of await c.keys()) if (!voulus.has(new URL(r.url).pathname.split('/carte/')[1])) await c.delete(r);   // anciens morceaux
     const deja = new Set((await c.keys()).map(r => new URL(r.url).pathname.split('/carte/')[1]));
